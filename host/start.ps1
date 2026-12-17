@@ -1,0 +1,27 @@
+﻿# M1-1: 방 서버(next start)를 띄우고 Tailscale Funnel 로 공개한다. 로그온 작업이 이 스크립트를 부른다.
+param(
+  [string]$RoomDir = "C:\dev\nwat-room",
+  [int]$Port = 3100
+)
+$ErrorActionPreference = "Stop"
+$LogDir = Join-Path $PSScriptRoot "logs"
+New-Item -ItemType Directory -Force $LogDir | Out-Null
+$Log = Join-Path $LogDir "room.log"
+
+# 이미 떠 있으면 그대로 둔다 (중복 실행 방지)
+$busy = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+if ($busy) {
+  Write-Host "포트 $Port 이 이미 쓰이고 있어요 (PID $($busy.OwningProcess)). 방 서버는 새로 띄우지 않아요."
+} else {
+  # /api/version 이 Vercel 처럼 커밋을 돌려주게 한다 (Agy 반영 확인용)
+  $env:VERCEL_GIT_COMMIT_SHA = (git -C $RoomDir rev-parse HEAD).Trim()
+  $env:PORT = "$Port"
+  Start-Process -FilePath "cmd.exe" -WorkingDirectory $RoomDir -WindowStyle Hidden `
+    -ArgumentList "/c", "npx next start -p $Port >> `"$Log`" 2>&1"
+  Write-Host "방 서버 시작: http://localhost:$Port (로그 $Log)"
+}
+
+# Funnel: --bg 설정은 tailscaled 서비스에 저장돼 재부팅 뒤에도 유지된다. 다시 불러도 같은 설정이라 안전하다
+tailscale funnel --bg $Port
+if ($LASTEXITCODE -ne 0) { throw "tailscale funnel 실패. MagicDNS·HTTPS·funnel 정책을 켰는지 확인해 주세요 (M1-1 문서 3번)." }
+tailscale funnel status

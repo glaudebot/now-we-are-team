@@ -1,0 +1,12 @@
+# 스택
+
+| 항목 | 버전·설정 |
+|---|---|
+| OS | Windows (건희 PC) |
+| Node | 22 LTS |
+| 방 앱 | `glaudebot/we-are-not-a-team` main, `next start -p 3100` |
+| 공개 주소 | Tailscale Funnel (`tailscale funnel --bg 3100`) |
+| 자동 시작 | 작업 스케줄러 로그온 트리거 `nwat-room` |
+
+## 변경 기록
+- 2026-12-17 M1-1: 처음 구성. Tailscale Funnel 선택 (#3483)
