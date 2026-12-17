@@ -7,8 +7,10 @@
 | 방 앱 | `glaudebot/we-are-not-a-team` main, `next start -p 3100` |
 | 공개 주소 | Tailscale Funnel (`tailscale funnel --bg 3100`) |
 | 디스패처 | `host/dispatcher/server.mjs` (Node 내장만, 127.0.0.1:3101) → Claude Code CLI `claude -p` |
+| Agy 깨움 | 디스패처 `/fire {agent:"agy"}` → 워커 `127.0.0.1:3102/wake` (M1-3). 워커 하트비트 5분, 예비 폴링 인박스 10분·옵시디언 1시간 |
 | 자동 시작 | 작업 스케줄러 로그온 트리거 `nwat-room` |
 
 ## 변경 기록
 - 2026-12-17 M1-1: 처음 구성. Tailscale Funnel 선택 (#3483)
 - 2026-12-17 M1-2 1단계: 디스패처 추가 (의존성 없음), PC 에 Claude Code CLI 필요
+- 2026-12-17 M1-3: Agy 워커 폴링을 디스패처 깨움으로 (워커 깨움 포트 3102, 하트비트 30초 → 5분, 서버 살아 있음 판정 11분) (#3668)

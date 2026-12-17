@@ -2,6 +2,7 @@
 // 의존성 없음 (Node 내장만). 실행: node host/dispatcher/server.mjs  (설정은 host\.env.local)
 //
 //   POST /fire          {room_id, trigger_seq, from}  → 202 (큐에 넣음). 인증: Authorization: Bearer <DISPATCHER_SECRET>
+//   POST /fire          {agent:"agy", kind}           → Agy 워커 127.0.0.1 /wake 로 넘김 (M1-3). 202 = 워커가 받음, 502 = 못 받음
 //   GET  /health        → {ok, running, queued}
 //   ANY  /room/<경로>    → ROOM_API_BASE/<경로> 로 넘김 + Authorization: Bearer <AGENT_KEY_CLAUDE> 를 붙임
 //                          (클라우드 세션의 프록시 역할. 키는 claude 자식 프로세스에 넘기지 않는다)
@@ -37,6 +38,9 @@ function sameSecret(a, b) {
   const hb = createHash("sha256").update(String(b)).digest();
   return timingSafeEqual(ha, hb);
 }
+
+/** Agy 깨움 종류 (워커 scripts/agy-wake.mjs WAKE_KINDS 와 같음). 모르는 값은 inbox */
+export const AGY_WAKE_KINDS = ["inbox", "review", "command", "obsidian"];
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -137,6 +141,13 @@ export function createDispatcher(opts) {
         } catch {
           return send(res, 400, { error: "JSON 이 아니에요." });
         }
+        if (body?.agent === "agy") {
+          const kind = AGY_WAKE_KINDS.includes(body.kind) ? body.kind : "inbox";
+          if (!opts.wakeAgy) return send(res, 503, { error: "Agy 깨움이 설정되지 않았어요." });
+          const ok = await opts.wakeAgy(kind).catch(() => false);
+          if (!ok) log(`Agy 깨움 실패 (${kind})`);
+          return send(res, ok ? 202 : 502, ok ? { woke: "agy", kind } : { error: "Agy 워커가 깨움을 받지 않았어요." });
+        }
         const { job, error } = parseFire(body);
         if (error) return send(res, 400, { error });
         const key = `${job.roomId}:${job.seq}`;
@@ -195,6 +206,24 @@ export function makeClaudeRunner({ bin, args, cwd, timeoutMs, template, proxyBas
     });
 }
 
+/** Agy 워커 깨움 (M1-3): 워커의 127.0.0.1 /wake 에 같은 비밀로 넘긴다. 2초 안에 202 면 true */
+export function makeAgyWaker({ url, secret, fetchFn = fetch }) {
+  const target = `${url.replace(/\/+$/, "")}/wake`;
+  return async (kind) => {
+    try {
+      const res = await fetchFn(target, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ kind }),
+        signal: AbortSignal.timeout(2_000),
+      });
+      return res.status === 202;
+    } catch {
+      return false;
+    }
+  };
+}
+
 /** 실패하면 방에 짧은 오류 답장 (Claude 이름으로, 트리거에 답장) */
 export function makeFailReporter({ roomApiBase, agentKey }) {
   return async (job, result) => {
@@ -238,6 +267,12 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     appendFileSync(logFile, line + "\n");
   };
   const proxyBase = `http://127.0.0.1:${port}/room`;
+  // Agy 워커 깨움 주소 (M1-3). 워커 agy.env 의 AGY_WAKE_PORT·AGY_WAKE_SECRET(= DISPATCHER_SECRET) 와 맞춘다
+  const agyWakeUrl = (env.AGY_WAKE_URL || "http://127.0.0.1:3102").replace(/\/+$/, "");
+  if (!/^http:\/\/(127\.0\.0\.1|localhost):\d{2,5}$/.test(agyWakeUrl)) {
+    console.error(`AGY_WAKE_URL 은 http://127.0.0.1:<포트> 만 돼요 (지금 ${agyWakeUrl}).`);
+    process.exit(1);
+  }
   // 자식 claude 에는 방 키·비밀을 넘기지 않는다 (process.env 에는 원래 없음: .env.local 은 따로 읽음)
   const childEnv = { ...process.env };
   const { server } = createDispatcher({
@@ -257,6 +292,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       childEnv,
     }),
     onFail: makeFailReporter({ roomApiBase, agentKey: env.AGENT_KEY_CLAUDE }),
+    wakeAgy: makeAgyWaker({ url: agyWakeUrl, secret: env.DISPATCHER_SECRET }),
   });
-  server.listen(port, "127.0.0.1", () => log(`디스패처 시작 127.0.0.1:${port} → 방 ${roomApiBase}, 작업 폴더 ${workdir}`));
+  server.listen(port, "127.0.0.1", () =>
+    log(`디스패처 시작 127.0.0.1:${port} → 방 ${roomApiBase}, 작업 폴더 ${workdir}, Agy 깨움 ${agyWakeUrl}`),
+  );
 }
