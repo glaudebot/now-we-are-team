@@ -9,10 +9,14 @@ if (-not (Test-Path $EnvFile)) { throw "host\.env.local 이 없어요. .env.exam
 
 if (-not (Test-Path $RoomDir)) {
   git clone --branch $Branch https://github.com/glaudebot/we-are-not-a-team $RoomDir
+  if ($LASTEXITCODE -ne 0) { throw "git clone 실패" }
 } else {
   git -C $RoomDir fetch origin $Branch
+  if ($LASTEXITCODE -ne 0) { throw "git fetch 실패" }
   git -C $RoomDir checkout $Branch
+  if ($LASTEXITCODE -ne 0) { throw "git checkout 실패" }
   git -C $RoomDir pull --ff-only origin $Branch
+  if ($LASTEXITCODE -ne 0) { throw "git pull 실패 (로컬 변경이 있으면 정리해 주세요)" }
 }
 
 # Next.js 는 빌드 때 NEXT_PUBLIC_* 를 읽으니 방 앱 폴더에 .env.local 로 복사한다

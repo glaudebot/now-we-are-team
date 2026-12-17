@@ -17,7 +17,9 @@ if ($busy) {
     throw "$RoomDir\.env.local 이 없어요. host\.env.local 을 채우고 setup.ps1 을 먼저 실행해 주세요."
   }
   # /api/version 이 Vercel 처럼 커밋을 돌려주게 한다 (Agy 반영 확인용)
-  $env:VERCEL_GIT_COMMIT_SHA = (git -C $RoomDir rev-parse HEAD).Trim()
+  $sha = git -C $RoomDir rev-parse HEAD
+  if ($LASTEXITCODE -ne 0 -or -not $sha) { throw "$RoomDir 에서 git 커밋을 못 읽었어요. setup.ps1 을 먼저 실행해 주세요." }
+  $env:VERCEL_GIT_COMMIT_SHA = "$sha".Trim()
   $env:PORT = "$Port"
   Start-Process -FilePath "cmd.exe" -WorkingDirectory $RoomDir -WindowStyle Hidden `
     -ArgumentList "/c", "npx next start -p $Port >> `"$Log`" 2>&1"
