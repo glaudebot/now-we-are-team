@@ -6,6 +6,7 @@
 //   GET  /health        → {ok, running, queued}
 //   ANY  /room/<경로>    → ROOM_API_BASE/<경로> 로 넘김 + Authorization: Bearer <AGENT_KEY_CLAUDE> 를 붙임
 //                          (클라우드 세션의 프록시 역할. 키는 claude 자식 프로세스에 넘기지 않는다)
+//   GET  /vercel/<경로>  → VERCEL_API_BASE/<경로> (기본 Vercel 방 앱) + 같은 키. Claude 반영 뒤 운영 확인용, 읽기만
 //
 // 127.0.0.1 에만 연다 (Funnel·LAN 에 안 엶). 같은 PC 의 방 서버만 부른다.
 import { createServer } from "node:http";
@@ -112,12 +113,12 @@ export function createDispatcher(opts) {
     res.end(JSON.stringify(obj));
   }
 
-  async function proxy(req, res, path) {
+  async function proxy(req, res, path, apiBase = opts.roomApiBase) {
     const body = req.method === "GET" || req.method === "HEAD" ? undefined : await readBody(req, 60_000_000);
     const headers = {};
     for (const h of ["content-type", "accept"]) if (req.headers[h]) headers[h] = req.headers[h];
     headers.authorization = `Bearer ${opts.agentKey}`;
-    const upstream = await fetch(opts.roomApiBase + path, { method: req.method, headers, body });
+    const upstream = await fetch(apiBase + path, { method: req.method, headers, body });
     const buf = Buffer.from(await upstream.arrayBuffer());
     const out = {};
     const ct = upstream.headers.get("content-type");
@@ -162,6 +163,11 @@ export function createDispatcher(opts) {
       }
       if (url.pathname.startsWith("/room/")) {
         return await proxy(req, res, url.pathname.slice("/room".length) + url.search);
+      }
+      // Claude 반영 뒤 Vercel 운영 확인(/api/version·스모크)용. 읽기만 연다
+      if (url.pathname.startsWith("/vercel/") && opts.vercelApiBase) {
+        if (req.method !== "GET" && req.method !== "HEAD") return send(res, 405, { error: "읽기(GET)만 돼요." });
+        return await proxy(req, res, url.pathname.slice("/vercel".length) + url.search, opts.vercelApiBase);
       }
       send(res, 404, { error: "없는 경로예요." });
     } catch (e) {
@@ -279,10 +285,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     secret: env.DISPATCHER_SECRET,
     agentKey: env.AGENT_KEY_CLAUDE,
     roomApiBase,
+    vercelApiBase: (env.VERCEL_API_BASE || "https://we-are-not-a-team.vercel.app").replace(/\/+$/, ""),
     log,
     runJob: makeClaudeRunner({
       bin: env.CLAUDE_BIN || "claude",
-      // 클라우드 예약 세션처럼 묻지 않고 돈다. main push·배포 금지는 프롬프트·지침이 막는다
+      // 클라우드 예약 세션처럼 묻지 않고 돈다. main 반영은 건희 반영 버튼 승인 때만 (prompt.md·CLAUDE_AGENT.md 5번)
       args: ["-p", "--permission-mode", env.CLAUDE_PERMISSION_MODE || "bypassPermissions"],
       cwd: workdir,
       timeoutMs: Number(env.CLAUDE_TIMEOUT_MIN || 30) * 60_000,
