@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { createDispatcher, parseEnvFile, parseFire, buildPrompt, makeClaudeRunner } from "./server.mjs";
+import { createDispatcher, parseEnvFile, parseFire, buildPrompt, makeClaudeRunner, makeAgyWaker } from "./server.mjs";
 
 const SECRET = "s".repeat(32);
 const KEY = "k".repeat(32);
@@ -110,4 +110,52 @@ test("makeClaudeRunner: stdin 으로 프롬프트, 시간 초과면 끔", { skip
   const slow = makeClaudeRunner({ ...base, bin: "sleep", args: ["5"], timeoutMs: 100 });
   const r = await slow({ roomId: ROOM, seq: 8, from: "a" });
   assert.equal(r.timedOut, true);
+});
+
+test("fire agy: 워커로 넘기고 받으면 202, 못 받으면 502, 큐에는 안 넣음 (M1-3)", async () => {
+  const woke = [];
+  let accept = true;
+  const ran = [];
+  const { server } = createDispatcher({
+    secret: SECRET,
+    agentKey: KEY,
+    roomApiBase: "http://127.0.0.1:1",
+    runJob: async (job) => (ran.push(job.seq), { code: 0 }),
+    wakeAgy: async (kind) => (woke.push(kind), accept),
+  });
+  const base = await listen(server);
+  const fire = (body, secret = SECRET) =>
+    fetch(`${base}/fire`, { method: "POST", headers: { Authorization: `Bearer ${secret}` }, body: JSON.stringify(body) });
+  try {
+    assert.equal((await fire({ agent: "agy", kind: "obsidian" }, "wrong")).status, 401);
+    assert.equal((await fire({ agent: "agy", kind: "obsidian" })).status, 202);
+    assert.equal((await fire({ agent: "agy", kind: "이상한 값" })).status, 202);
+    accept = false;
+    assert.equal((await fire({ agent: "agy", kind: "review" })).status, 502);
+    assert.deepEqual(woke, ["obsidian", "inbox", "review"]);
+    assert.deepEqual(ran, []);
+  } finally {
+    server.close();
+  }
+});
+
+test("makeAgyWaker: 같은 비밀로 /wake, 202 만 성공, 연결 실패는 false", async () => {
+  let seen;
+  const worker = createServer((req, res) => {
+    let b = "";
+    req.on("data", (d) => (b += d));
+    req.on("end", () => {
+      seen = { url: req.url, auth: req.headers.authorization, body: b };
+      res.writeHead(202);
+      res.end("{}");
+    });
+  });
+  const url = await listen(worker);
+  try {
+    assert.equal(await makeAgyWaker({ url: url + "/", secret: SECRET })("command"), true);
+    assert.deepEqual(seen, { url: "/wake", auth: `Bearer ${SECRET}`, body: '{"kind":"command"}' });
+  } finally {
+    worker.close();
+  }
+  assert.equal(await makeAgyWaker({ url: "http://127.0.0.1:1", secret: SECRET })("inbox"), false);
 });
