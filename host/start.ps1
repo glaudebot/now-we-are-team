@@ -11,13 +11,23 @@ $Log = Join-Path $LogDir "room.log"
 # 이미 떠 있으면 그대로 둔다 (중복 실행 방지)
 $busy = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
 if ($busy) {
-  Write-Host "포트 $Port 이 이미 쓰이고 있어요 (PID $($busy.OwningProcess)). 방 서버는 새로 띄우지 않아요."
+  Write-Host "포트 $Port 이 이미 쓰이고 있어요 (PID $(($busy | Select-Object -First 1).OwningProcess)). 방 서버는 새로 띄우지 않아요."
 } else {
   # /api/version 이 Vercel 처럼 커밋을 돌려주게 한다 (Agy 반영 확인용)
   $env:VERCEL_GIT_COMMIT_SHA = (git -C $RoomDir rev-parse HEAD).Trim()
   $env:PORT = "$Port"
   Start-Process -FilePath "cmd.exe" -WorkingDirectory $RoomDir -WindowStyle Hidden `
     -ArgumentList "/c", "npx next start -p $Port >> `"$Log`" 2>&1"
+  # 떴는지 확인한다: 60초 안에 포트가 안 열리면 로그 끝을 보여 주고 멈춘다
+  $up = $false
+  for ($i = 0; $i -lt 30; $i++) {
+    Start-Sleep -Seconds 2
+    if (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) { $up = $true; break }
+  }
+  if (-not $up) {
+    if (Test-Path $Log) { Get-Content $Log -Tail 20 }
+    throw "방 서버가 60초 안에 뜨지 않았어요. 로그: $Log"
+  }
   Write-Host "방 서버 시작: http://localhost:$Port (로그 $Log)"
 }
 
