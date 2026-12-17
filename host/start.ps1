@@ -13,6 +13,9 @@ $busy = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Silentl
 if ($busy) {
   Write-Host "포트 $Port 이 이미 쓰이고 있어요 (PID $(($busy | Select-Object -First 1).OwningProcess)). 방 서버는 새로 띄우지 않아요."
 } else {
+  if (-not (Test-Path (Join-Path $RoomDir ".env.local"))) {
+    throw "$RoomDir\.env.local 이 없어요. host\.env.local 을 채우고 setup.ps1 을 먼저 실행해 주세요."
+  }
   # /api/version 이 Vercel 처럼 커밋을 돌려주게 한다 (Agy 반영 확인용)
   $env:VERCEL_GIT_COMMIT_SHA = (git -C $RoomDir rev-parse HEAD).Trim()
   $env:PORT = "$Port"
