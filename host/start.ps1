@@ -13,8 +13,18 @@ $busy = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Silentl
 if ($busy) {
   Write-Host "포트 $Port 이 이미 쓰이고 있어요 (PID $(($busy | Select-Object -First 1).OwningProcess)). 방 서버는 새로 띄우지 않아요."
 } else {
-  if (-not (Test-Path (Join-Path $RoomDir ".env.local"))) {
-    throw "$RoomDir\.env.local 이 없어요. host\.env.local 을 채우고 setup.ps1 을 먼저 실행해 주세요."
+  $HostEnv = Join-Path $PSScriptRoot ".env.local"
+  $RoomEnv = Join-Path $RoomDir ".env.local"
+  # host\.env.local 을 고친 뒤 start 만 해도 새 키가 들어가게 맞춘다 (#3558: 서버 키만 바꾸고 start 했더니 옛 키로 뜸)
+  if ((Test-Path $HostEnv) -and (Test-Path $RoomDir)) {
+    $changed = -not (Test-Path $RoomEnv) -or ((Get-FileHash $HostEnv).Hash -ne (Get-FileHash $RoomEnv).Hash)
+    if ($changed) {
+      Copy-Item $HostEnv $RoomEnv -Force
+      Write-Host "host\.env.local 을 방 앱으로 복사했어요. NEXT_PUBLIC_* 값을 바꿨다면 setup.ps1 로 다시 빌드해야 화면에 반영돼요."
+    }
+  }
+  if (-not (Test-Path $RoomEnv)) {
+    throw "$RoomEnv 이 없어요. host\.env.local 을 채우고 setup.ps1 을 먼저 실행해 주세요."
   }
   # /api/version 이 Vercel 처럼 커밋을 돌려주게 한다 (Agy 반영 확인용)
   $sha = git -C $RoomDir rev-parse HEAD
