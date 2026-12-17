@@ -159,3 +159,35 @@ test("makeAgyWaker: 같은 비밀로 /wake, 202 만 성공, 연결 실패는 fal
   }
   assert.equal(await makeAgyWaker({ url: "http://127.0.0.1:1", secret: SECRET })("inbox"), false);
 });
+
+test("/vercel 프록시: GET 만 Vercel 주소로 넘기고, 쓰기는 405", async () => {
+  let seen;
+  const upstream = createServer((req, res) => {
+    seen = { url: req.url, method: req.method, auth: req.headers.authorization };
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end('{"ok":true,"commit":"abc"}');
+  });
+  const up = await listen(upstream);
+  const { server } = createDispatcher({
+    secret: SECRET,
+    agentKey: KEY,
+    roomApiBase: "http://127.0.0.1:9",
+    vercelApiBase: up,
+    runJob: async () => ({ code: 0 }),
+  });
+  const base = await listen(server);
+  try {
+    const r = await fetch(`${base}/vercel/api/version`);
+    assert.equal(r.status, 200);
+    assert.deepEqual(await r.json(), { ok: true, commit: "abc" });
+    assert.equal(seen.url, "/api/version");
+    assert.equal(seen.auth, `Bearer ${KEY}`);
+    seen = null;
+    const w = await fetch(`${base}/vercel/api/messages`, { method: "POST", body: "{}" });
+    assert.equal(w.status, 405);
+    assert.equal(seen, null);
+  } finally {
+    server.close();
+    upstream.close();
+  }
+});
