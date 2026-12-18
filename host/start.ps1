@@ -1,7 +1,9 @@
-﻿# M1-1: 방 서버(next start)를 띄우고 Tailscale Funnel 로 공개한다. 로그온 작업이 이 스크립트를 부른다.
+﻿# M1-1/M1-2: 방 서버(next start)를 띄우고 Tailscale Funnel 로 공개하며, 설정돼 있으면 디스패처(server.mjs)도 함께 띄운다. 로그온 작업이 이 스크립트를 부른다.
 param(
   [string]$RoomDir = "C:\dev\nwat-room",
-  [int]$Port = 3100
+  [int]$Port = 3100,
+  [int]$DispatcherPort = 0,
+  [switch]$SkipDispatcher
 )
 $ErrorActionPreference = "Stop"
 $LogDir = Join-Path $PSScriptRoot "logs"
@@ -76,3 +78,83 @@ if ($alreadyOpen) {
   }
 }
 & $ts funnel status
+
+function Read-HostEnv {
+  param([string]$Path)
+  $map = @{}
+  if (-not (Test-Path $Path)) { return $map }
+  foreach ($raw in (Get-Content $Path -Encoding UTF8)) {
+    $line = $raw.Trim()
+    if (-not $line -or $line.StartsWith("#")) { continue }
+    $idx = $line.IndexOf("=")
+    if ($idx -lt 1) { continue }
+    $k = $line.Substring(0, $idx).Trim()
+    $v = $line.Substring($idx + 1).Trim()
+    if (($v.StartsWith('"') -and $v.EndsWith('"')) -or ($v.StartsWith("'") -and $v.EndsWith("'"))) {
+      if ($v.Length -ge 2) { $v = $v.Substring(1, $v.Length - 2) }
+    }
+    $map[$k] = $v
+  }
+  return $map
+}
+
+function Resolve-NodeExe {
+  $cmd = Get-Command node -ErrorAction SilentlyContinue
+  if ($cmd -and $cmd.Source) { return $cmd.Source }
+  $fallback = Join-Path $env:ProgramFiles "nodejs\node.exe"
+  if (Test-Path $fallback) { return $fallback }
+  return $null
+}
+
+# M1-2 3단계: 디스패처(127.0.0.1) 자동 시작. 이미 떠 있거나 필수 설정이 없으면 방 서버 시작을 막지 않고 건너뛴다
+if (-not $SkipDispatcher) {
+  $HostEnvPath = Join-Path $PSScriptRoot ".env.local"
+  $envMap = Read-HostEnv -Path $HostEnvPath
+  $dispPort = $DispatcherPort
+  if ($dispPort -le 0) {
+    $parsedDisp = 0
+    if ($envMap["DISPATCHER_PORT"] -and [int]::TryParse($envMap["DISPATCHER_PORT"], [ref]$parsedDisp) -and $parsedDisp -gt 0) {
+      $dispPort = $parsedDisp
+    } else {
+      $dispPort = 3101
+    }
+  }
+
+  $dispBusy = Get-NetTCPConnection -LocalPort $dispPort -State Listen -ErrorAction SilentlyContinue
+  if ($dispBusy) {
+    Write-Host "포트 $dispPort 이 이미 쓰이고 있어요 (PID $(($dispBusy | Select-Object -First 1).OwningProcess)). 디스패처는 새로 띄우지 않아요."
+  } else {
+    $DispatcherScript = Join-Path $PSScriptRoot "dispatcher\server.mjs"
+    $ClaudeWorkdir = if ($envMap["CLAUDE_WORKDIR"]) { $envMap["CLAUDE_WORKDIR"] } else { "C:\dev\claude" }
+    $hasSecret = $envMap["DISPATCHER_SECRET"] -and ($envMap["DISPATCHER_SECRET"].Length -ge 24)
+    $hasAgentKey = $envMap["AGENT_KEY_CLAUDE"] -and ($envMap["AGENT_KEY_CLAUDE"].Length -ge 24)
+    $nodeExe = Resolve-NodeExe
+
+    if (-not (Test-Path $DispatcherScript)) {
+      Write-Host "디스패처 스크립트($DispatcherScript)가 없어 자동 시작을 건너뛰어요."
+    } elseif (-not $hasSecret -or -not $hasAgentKey) {
+      Write-Host "host\.env.local 에 DISPATCHER_SECRET 또는 AGENT_KEY_CLAUDE(24자 이상)가 없어 디스패처 자동 시작을 건너뛰어요."
+    } elseif (-not (Test-Path $ClaudeWorkdir)) {
+      Write-Host "작업 폴더($ClaudeWorkdir)가 없어 디스패처 자동 시작을 건너뛰어요."
+    } elseif (-not $nodeExe) {
+      Write-Host "node 실행 파일을 찾지 못해 디스패처 자동 시작을 건너뛰어요."
+    } else {
+      $RepoRoot = Split-Path -Parent $PSScriptRoot
+      $DispatcherLog = Join-Path $LogDir "dispatcher.log"
+      $DispatcherErrLog = Join-Path $LogDir "dispatcher-startup-err.log"
+      Start-Process -FilePath $nodeExe -ArgumentList "`"$DispatcherScript`"" -WorkingDirectory $RepoRoot `
+        -WindowStyle Hidden -RedirectStandardError $DispatcherErrLog
+      $dispUp = $false
+      for ($i = 0; $i -lt 20; $i++) {
+        Start-Sleep -Seconds 1
+        if (Get-NetTCPConnection -LocalPort $dispPort -State Listen -ErrorAction SilentlyContinue) { $dispUp = $true; break }
+      }
+      if (-not $dispUp) {
+        if (Test-Path $DispatcherErrLog) { Get-Content $DispatcherErrLog -Tail 20 }
+        if (Test-Path $DispatcherLog) { Get-Content $DispatcherLog -Tail 20 }
+        throw "디스패처가 20초 안에 뜨지 않았어요. 로그: $DispatcherLog"
+      }
+      Write-Host "디스패처 시작: http://127.0.0.1:$dispPort (로그 $DispatcherLog)"
+    }
+  }
+}
