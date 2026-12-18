@@ -15,9 +15,10 @@
 git clone https://github.com/glaudebot/now-we-are-team C:\dev\nwat
 cd C:\dev\nwat
 copy .env.example host\.env.local   # 값은 Vercel 환경 변수에서 직접 붙여 넣기 (채팅·저장소에 쓰지 않기)
-powershell -ExecutionPolicy Bypass -File host\setup.ps1        # 방 앱 clone·npm ci·build
+powershell -ExecutionPolicy Bypass -File host\setup.ps1        # 방 앱 clone·조건부 npm ci·build
 powershell -ExecutionPolicy Bypass -File host\start.ps1        # next start :3100 + funnel
-powershell -ExecutionPolicy Bypass -File host\install-task.ps1 # 로그온 자동 시작 등록 (관리자)
+powershell -ExecutionPolicy Bypass -File host\reload.ps1       # 옆 폴더 빌드 뒤 최소 중단 교체 (디스패처가 자동 실행)
+powershell -ExecutionPolicy Bypass -File host\install-task.ps1 # 로그온 자동 시작 등록 (일반 권한, 기존 Highest 교체 시 관리자 1회)
 ```
 - 방 앱 위치 기본값: `C:\dev\nwat-room` (`-RoomDir` 로 바꿀 수 있어요)
 - 로그: `host\logs\room.log`

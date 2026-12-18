@@ -15,6 +15,12 @@ import { appendFileSync, mkdirSync, readFileSync, existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash, timingSafeEqual } from "node:crypto";
+import {
+  createAutoReloader,
+  makeGitShaReaders,
+  makePowerShellReloader,
+  makeReloadFailNotifier,
+} from "./auto-reload.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HOST_DIR = resolve(HERE, "..");
@@ -70,10 +76,12 @@ export function createDispatcher(opts) {
   const queue = [];
   const seen = new Set(); // 같은 trigger_seq 는 한 번만 (최근 500개)
   let running = null;
+  let swapHeld = false;
+  const idleWaiters = [];
   const log = opts.log ?? (() => {});
 
   async function pump() {
-    if (running || queue.length === 0) return;
+    if (running || swapHeld || queue.length === 0) return;
     running = queue.shift();
     const job = running;
     const started = Date.now();
@@ -94,7 +102,26 @@ export function createDispatcher(opts) {
       }
     }
     running = null;
+    if (swapHeld) {
+      while (idleWaiters.length) idleWaiters.shift()();
+      return;
+    }
     pump();
+  }
+
+  /** 방 서버 교체(Swap) 직전 진행 중인 claude 세션이 끝나기를 기다리고, 끝날 때까지 새 작업을 잠근다 */
+  async function acquireSwapGate() {
+    swapHeld = true;
+    if (running) {
+      await new Promise((resolveIdle) => idleWaiters.push(resolveIdle));
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      swapHeld = false;
+      pump();
+    };
   }
 
   async function readBody(req, limit = 1_000_000) {
@@ -131,7 +158,7 @@ export function createDispatcher(opts) {
     try {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       if (url.pathname === "/health" && req.method === "GET") {
-        return send(res, 200, { ok: true, running: running?.seq ?? null, queued: queue.length });
+        return send(res, 200, { ok: true, running: running?.seq ?? null, queued: queue.length, reloading: swapHeld });
       }
       if (url.pathname === "/fire" && req.method === "POST") {
         const auth = (req.headers.authorization ?? "").match(/^Bearer\s+(.+)$/i)?.[1]?.trim() ?? "";
@@ -177,7 +204,7 @@ export function createDispatcher(opts) {
     }
   });
 
-  return { server, state: () => ({ running, queue: [...queue] }) };
+  return { server, acquireSwapGate, state: () => ({ running, queue: [...queue], reloading: swapHeld }) };
 }
 
 /** 실제 실행: 작업 폴더에서 claude -p (프롬프트는 stdin). 시간 초과면 프로세스 트리째 끈다 */
@@ -281,11 +308,12 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   }
   // 자식 claude 에는 방 키·비밀을 넘기지 않는다 (process.env 에는 원래 없음: .env.local 은 따로 읽음)
   const childEnv = { ...process.env };
-  const { server } = createDispatcher({
+  const vercelApiBase = (env.VERCEL_API_BASE || "https://we-are-not-a-team.vercel.app").replace(/\/+$/, "");
+  const { server, acquireSwapGate } = createDispatcher({
     secret: env.DISPATCHER_SECRET,
     agentKey: env.AGENT_KEY_CLAUDE,
     roomApiBase,
-    vercelApiBase: (env.VERCEL_API_BASE || "https://we-are-not-a-team.vercel.app").replace(/\/+$/, ""),
+    vercelApiBase,
     log,
     runJob: makeClaudeRunner({
       bin: env.CLAUDE_BIN || "claude",
@@ -301,7 +329,45 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     onFail: makeFailReporter({ roomApiBase, agentKey: env.AGENT_KEY_CLAUDE }),
     wakeAgy: makeAgyWaker({ url: agyWakeUrl, secret: env.DISPATCHER_SECRET }),
   });
-  server.listen(port, "127.0.0.1", () =>
-    log(`디스패처 시작 127.0.0.1:${port} → 방 ${roomApiBase}, 작업 폴더 ${workdir}, Agy 깨움 ${agyWakeUrl}`),
-  );
+
+  const roomDir = env.ROOM_DIR || "C:\\dev\\nwat-room";
+  const roomBranch = env.ROOM_BRANCH || "main";
+  const roomPort = Number(env.ROOM_PORT || 3100);
+  const reloadIntervalSec =
+    env.ROOM_RELOAD_INTERVAL_SEC !== undefined && env.ROOM_RELOAD_INTERVAL_SEC !== ""
+      ? Number(env.ROOM_RELOAD_INTERVAL_SEC)
+      : 90;
+  const reloadNotifyRoomId = env.ROOM_RELOAD_NOTIFY_ROOM_ID || undefined;
+  let autoReloader = null;
+  if (reloadIntervalSec > 0 && process.platform === "win32") {
+    const shaReaders = makeGitShaReaders({ roomDir, branch: roomBranch });
+    const psReloader = makePowerShellReloader({
+      scriptPath: join(HOST_DIR, "reload.ps1"),
+      roomDir,
+      branch: roomBranch,
+      port: roomPort,
+    });
+    const failNotifier = makeReloadFailNotifier({
+      roomApiBase,
+      vercelApiBase,
+      agentKey: env.AGENT_KEY_CLAUDE,
+      roomId: reloadNotifyRoomId,
+    });
+    autoReloader = createAutoReloader({
+      intervalMs: reloadIntervalSec * 1000,
+      ...shaReaders,
+      ...psReloader,
+      acquireSwapGate,
+      onFail: failNotifier,
+      log,
+    });
+  }
+
+  server.listen(port, "127.0.0.1", () => {
+    log(`디스패처 시작 127.0.0.1:${port} → 방 ${roomApiBase}, 작업 폴더 ${workdir}, Agy 깨움 ${agyWakeUrl}`);
+    if (autoReloader) {
+      autoReloader.start();
+      log(`방 서버 자동 리로드 감시: ${roomDir} (${roomBranch}, ${reloadIntervalSec}초 간격)`);
+    }
+  });
 }
