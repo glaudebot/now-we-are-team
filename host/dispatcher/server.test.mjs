@@ -685,3 +685,135 @@ test("makeClaudeRunner: deploy 승인은 claude 미기동·직접 실행, 일반
   assert.equal(directCount, 1);
   assert.equal(fetchCount, 2);
 });
+
+test("POST /reload-room + allowDuringDeploy: 배포 중 autoReloader 게이트만 풀고 selfUpdater 게이트는 대기 유지", async () => {
+  let releaseDeploy;
+  const deployGate = new Promise((r) => (releaseDeploy = r));
+  let reloadCalls = 0;
+  const events = [];
+  const { server, acquireSwapGate } = createDispatcher({
+    secret: SECRET,
+    agentKey: KEY,
+    roomApiBase: "http://127.0.0.1:1",
+    triggerRoomReload: () => {
+      reloadCalls += 1;
+      return { triggered: true, queued: false };
+    },
+    runJob: async (job) => {
+      events.push(`job-start:${job.seq}`);
+      if (job.seq === 50) await deployGate;
+      events.push(`job-end:${job.seq}`);
+      return { code: 0 };
+    },
+  });
+  const base = await listen(server);
+  try {
+    const fireRes = await fetch(`${base}/fire`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${SECRET}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ room_id: ROOM, trigger_seq: 50 }),
+    });
+    assert.equal(fireRes.status, 202);
+    await new Promise((r) => setTimeout(r, 20));
+
+    let roomGateResolved = false;
+    let selfGateResolved = false;
+    const roomGatePromise = acquireSwapGate({ allowDuringDeploy: true }).then((rel) => {
+      roomGateResolved = true;
+      events.push("room-gate:acquired");
+      return rel;
+    });
+    const selfGatePromise = acquireSwapGate({ allowDuringDeploy: false }).then((rel) => {
+      selfGateResolved = true;
+      events.push("self-gate:acquired");
+      return rel;
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(roomGateResolved, false);
+    assert.equal(selfGateResolved, false);
+
+    // 잘못된 JSON 은 400
+    const badRes = await fetch(`${base}/reload-room`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{bad",
+    });
+    assert.equal(badRes.status, 400);
+
+    // 다른 seq 면 allowSwap=false 이고 게이트는 그대로 대기
+    const mismatchRes = await fetch(`${base}/reload-room`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ trigger_seq: 999 }),
+    });
+    assert.equal(mismatchRes.status, 202);
+    assert.deepEqual(await mismatchRes.json(), { ok: true, allowSwap: false, triggered: true, queued: false });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(roomGateResolved, false);
+
+    // 현재 실행 중인 seq 50 을 주면 autoReloader 게이트만 즉시 풀린다
+    const matchRes = await fetch(`${base}/reload-room`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ trigger_seq: 50 }),
+    });
+    assert.equal(matchRes.status, 202);
+    assert.deepEqual(await matchRes.json(), { ok: true, allowSwap: true, triggered: true, queued: false });
+    const releaseRoom = await roomGatePromise;
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(roomGateResolved, true);
+    assert.equal(selfGateResolved, false);
+    assert.equal(reloadCalls, 2);
+
+    releaseRoom();
+    releaseDeploy();
+    const releaseSelf = await selfGatePromise;
+    assert.equal(selfGateResolved, true);
+    releaseSelf();
+    assert.deepEqual(events, ["job-start:50", "room-gate:acquired", "job-end:50", "self-gate:acquired"]);
+  } finally {
+    server.close();
+  }
+});
+
+test("중첩 acquireSwapGate: 모든 게이트가 release된 뒤에야 대기 중인 큐 작업이 실행된다", async () => {
+  const ran = [];
+  const { server, acquireSwapGate } = createDispatcher({
+    secret: SECRET,
+    agentKey: KEY,
+    roomApiBase: "http://127.0.0.1:1",
+    runJob: async (job) => {
+      ran.push(job.seq);
+      return { code: 0 };
+    },
+  });
+  const base = await listen(server);
+  try {
+    const rel1 = await acquireSwapGate({ allowDuringDeploy: true });
+    const rel2 = await acquireSwapGate({ allowDuringDeploy: false });
+    assert.equal(
+      (
+        await fetch(`${base}/fire`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${SECRET}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ room_id: ROOM, trigger_seq: 301 }),
+        })
+      ).status,
+      202,
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(ran, []);
+
+    rel1();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(ran, []);
+    assert.equal((await (await fetch(`${base}/health`)).json()).reloading, true);
+
+    rel2();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(ran, [301]);
+    assert.equal((await (await fetch(`${base}/health`)).json()).reloading, false);
+  } finally {
+    server.close();
+  }
+});

@@ -6,7 +6,8 @@
 //   GET  /health        → {ok, running, queued}
 //   ANY  /room/<경로>    → ROOM_API_BASE/<경로> 로 넘김 + Authorization: Bearer <AGENT_KEY_CLAUDE> 를 붙임
 //                          (클라우드 세션의 프록시 역할. 키는 claude 자식 프로세스에 넘기지 않는다)
-//   GET  /vercel/<경로>  → VERCEL_API_BASE/<경로> (기본 Vercel 방 앱) + 같은 키. Claude 반영 뒤 운영 확인용, 읽기만
+//   POST /reload-room   {trigger_seq?}               → 방 서버 리로드 즉시 깨움 + 해당 작업 중 방 서버 교체 허용(교착 방지)
+//   GET  /vercel/<경로>  → VERCEL_API_BASE/<경로> (선택적 백업, VERCEL_API_BASE 설정 시) + 같은 키. 읽기만
 //
 // 127.0.0.1 에만 연다 (Funnel·LAN 에 안 엶). 같은 PC 의 방 서버만 부른다.
 import { createServer } from "node:http";
@@ -310,13 +311,28 @@ export function createDispatcher(opts) {
   const queue = [];
   const seen = new Set(); // 같은 trigger_seq 는 한 번만 (최근 500개)
   let running = null;
-  let swapHeld = false;
+  let swapHoldCount = 0;
+  let allowRoomSwapSeq = null;
   const idleWaiters = [];
   const log = opts.log ?? (() => {});
 
+  function flushIdleWaiters(onlyDeployAllowed) {
+    if (!onlyDeployAllowed) {
+      while (idleWaiters.length) idleWaiters.shift().resolve();
+      return;
+    }
+    for (let i = idleWaiters.length - 1; i >= 0; i -= 1) {
+      if (idleWaiters[i].allowDuringDeploy) {
+        const [waiter] = idleWaiters.splice(i, 1);
+        waiter.resolve();
+      }
+    }
+  }
+
   async function pump() {
-    if (running || swapHeld || queue.length === 0) return;
+    if (running || swapHoldCount > 0 || queue.length === 0) return;
     running = queue.shift();
+    allowRoomSwapSeq = null;
     const job = running;
     const started = Date.now();
     log(`시작 #${job.seq} (방 ${job.roomId.slice(0, 8)})`);
@@ -336,26 +352,39 @@ export function createDispatcher(opts) {
       }
     }
     running = null;
-    if (swapHeld) {
-      while (idleWaiters.length) idleWaiters.shift()();
+    allowRoomSwapSeq = null;
+    if (swapHoldCount > 0) {
+      flushIdleWaiters(false);
       return;
     }
     pump();
   }
 
-  /** 방 서버 교체(Swap) 직전 진행 중인 claude 세션이 끝나기를 기다리고, 끝날 때까지 새 작업을 잠근다 */
-  async function acquireSwapGate() {
-    swapHeld = true;
-    if (running) {
-      await new Promise((resolveIdle) => idleWaiters.push(resolveIdle));
+  /**
+   * 방 서버 교체(Swap) 직전 진행 중인 claude 세션이 끝나기를 기다리고, 끝날 때까지 새 작업을 잠근다.
+   * allowDuringDeploy: true 이고 allowRoomSwap(running.seq) 이 불린 경우에만 현재 배포 중인 세션과 동시 Swap 을 허용한다.
+   */
+  async function acquireSwapGate({ allowDuringDeploy = false } = {}) {
+    swapHoldCount += 1;
+    const canProceed = () =>
+      !running || (allowDuringDeploy && allowRoomSwapSeq !== null && allowRoomSwapSeq === running.seq);
+    if (!canProceed()) {
+      await new Promise((resolveIdle) => idleWaiters.push({ resolve: resolveIdle, allowDuringDeploy }));
     }
     let released = false;
     return () => {
       if (released) return;
       released = true;
-      swapHeld = false;
-      pump();
+      swapHoldCount = Math.max(0, swapHoldCount - 1);
+      if (swapHoldCount === 0) pump();
     };
+  }
+
+  function allowRoomSwap(seq) {
+    if (!running || running.seq !== seq) return false;
+    allowRoomSwapSeq = seq;
+    flushIdleWaiters(true);
+    return true;
   }
 
   async function readBody(req, limit = 1_000_000) {
@@ -392,7 +421,23 @@ export function createDispatcher(opts) {
     try {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       if (url.pathname === "/health" && req.method === "GET") {
-        return send(res, 200, { ok: true, running: running?.seq ?? null, queued: queue.length, reloading: swapHeld });
+        return send(res, 200, { ok: true, running: running?.seq ?? null, queued: queue.length, reloading: swapHoldCount > 0 });
+      }
+      if (url.pathname === "/reload-room" && req.method === "POST") {
+        let body = {};
+        const raw = (await readBody(req, 10_000)).toString("utf8").trim();
+        if (raw) {
+          try {
+            body = JSON.parse(raw);
+          } catch {
+            return send(res, 400, { error: "JSON 이 아니에요." });
+          }
+        }
+        const seq = Number(body?.trigger_seq);
+        const allowSwap = Number.isSafeInteger(seq) && seq > 0 ? allowRoomSwap(seq) : false;
+        const reload = opts.triggerRoomReload ? opts.triggerRoomReload() : { triggered: false, reason: "disabled" };
+        log(`방 서버 즉시 리로드 요청 (trigger_seq=${Number.isSafeInteger(seq) && seq > 0 ? seq : "-"}, allowSwap=${allowSwap}, triggered=${Boolean(reload?.triggered)})`);
+        return send(res, reload?.triggered ? 202 : 200, { ok: true, allowSwap, ...reload });
       }
       if (url.pathname === "/fire" && req.method === "POST") {
         const auth = (req.headers.authorization ?? "").match(/^Bearer\s+(.+)$/i)?.[1]?.trim() ?? "";
@@ -438,7 +483,12 @@ export function createDispatcher(opts) {
     }
   });
 
-  return { server, acquireSwapGate, state: () => ({ running, queue: [...queue], reloading: swapHeld }) };
+  return {
+    server,
+    acquireSwapGate,
+    allowRoomSwap,
+    state: () => ({ running, queue: [...queue], reloading: swapHoldCount > 0 }),
+  };
 }
 
 /** 실제 실행: 반영 승인은 LLM 없이 직접 실행하고, 나머지는 작업 폴더에서 claude -p (프롬프트는 stdin). 시간 초과면 프로세스 트리째 끈다 */
@@ -582,7 +632,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const resolveModel = makeModelResolver({ defaultModel, reviewModel, fetchTrigger, log });
   // 자식 claude 에는 방 키·비밀을 넘기지 않는다 (process.env 에는 원래 없음: .env.local 은 따로 읽음)
   const childEnv = { ...process.env };
-  const vercelApiBase = (env.VERCEL_API_BASE || "https://we-are-not-a-team.vercel.app").replace(/\/+$/, "");
+  const vercelApiBase = (env.VERCEL_API_BASE || "").replace(/\/+$/, "");
   const claudeTimeoutMs = Number(env.CLAUDE_TIMEOUT_MIN || 30) * 60_000;
   const deployRepoDir = join(workdir, "we-are-not-a-team");
   const deployScriptPath = join(deployRepoDir, "scripts", "claude-deploy.mjs");
@@ -608,12 +658,14 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       }
     },
   });
+  let autoReloader = null;
   const { server, acquireSwapGate } = createDispatcher({
     secret: env.DISPATCHER_SECRET,
     agentKey: env.AGENT_KEY_CLAUDE,
     roomApiBase,
     vercelApiBase,
     log,
+    triggerRoomReload: () => (autoReloader ? autoReloader.triggerNow() : { triggered: false, reason: "disabled" }),
     runJob: makeClaudeRunner({
       bin: env.CLAUDE_BIN || "claude",
       // 클라우드 예약 세션처럼 묻지 않고 돈다. main 반영은 건희 반영 버튼 승인 때만 (prompt.md·CLAUDE_AGENT.md 5번)
@@ -641,7 +693,6 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       ? Number(env.ROOM_RELOAD_INTERVAL_SEC)
       : 90;
   const reloadNotifyRoomId = env.ROOM_RELOAD_NOTIFY_ROOM_ID || undefined;
-  let autoReloader = null;
   if (reloadIntervalSec > 0 && process.platform === "win32") {
     const shaReaders = makeGitShaReaders({ roomDir, branch: roomBranch });
     const psReloader = makePowerShellReloader({
@@ -660,7 +711,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       intervalMs: reloadIntervalSec * 1000,
       ...shaReaders,
       ...psReloader,
-      acquireSwapGate,
+      acquireSwapGate: () => acquireSwapGate({ allowDuringDeploy: true }),
       onFail: failNotifier,
       log,
     });
@@ -678,7 +729,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       intervalMs: selfUpdateSec * 1000,
       ...makeHostShaReaders({ repoDir: hostRepoDir, branch: "main" }),
       ...makeSelfUpdater({ repoDir: hostRepoDir, serverPath: join(HERE, "server.mjs"), log }),
-      acquireSwapGate,
+      acquireSwapGate: () => acquireSwapGate({ allowDuringDeploy: false }),
       log,
     });
   }

@@ -171,7 +171,7 @@ export function makePowerShellReloader({
   };
 }
 
-/** 리로드 실패 시 채팅방에 알린다 (로컬 방 서버가 내려갔을 수 있어 Vercel 로 폴백) */
+/** 리로드 실패 시 채팅방에 알린다 (로컬 방 서버가 내려갔을 수 있어 VERCEL_API_BASE 설정 시 백업 폴백) */
 export function makeReloadFailNotifier({ roomApiBase, vercelApiBase, agentKey, roomId, fetchFn = fetch }) {
   return async ({ phase, currentSha, targetSha, error }) => {
     const phaseLabel = phase === "prepare" ? "옆 폴더 빌드(Prepare)" : "서버 교체(Swap)";
@@ -224,6 +224,7 @@ export function createAutoReloader({
   log = () => {},
 }) {
   let busy = false;
+  let rerunRequested = false;
   let lastFailedSha = null;
   let initTimer = null;
   let intervalTimer = null;
@@ -304,7 +305,23 @@ export function createAutoReloader({
       return { status: "reloaded", from: localSha, to: remoteSha };
     } finally {
       busy = false;
+      if (rerunRequested && !stopped) {
+        rerunRequested = false;
+        queueMicrotask(() => {
+          if (!stopped) void checkOnce();
+        });
+      }
     }
+  }
+
+  function triggerNow() {
+    if (stopped) return { triggered: false, reason: "stopped" };
+    if (busy) {
+      rerunRequested = true;
+      return { triggered: true, queued: true };
+    }
+    void checkOnce();
+    return { triggered: true, queued: false };
   }
 
   function start() {
@@ -337,6 +354,7 @@ export function createAutoReloader({
 
   return {
     checkOnce,
+    triggerNow,
     start,
     stop,
     state: () => ({ busy, lastFailedSha, running: Boolean(initTimer || intervalTimer) }),

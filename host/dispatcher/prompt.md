@@ -7,7 +7,7 @@ main(기본 브랜치)에 직접 push하지 않는다. 반영할 때가 되면 `
 `node "{{WORKDIR}}/we-are-not-a-team/scripts/claude-deploy.mjs" --room <room_id> --seq <trigger_seq> --base-url {{ROOM_API}}`
 
 PC 실행 규칙:
-- 채팅방 API 주소는 `https://we-are-not-a-team.vercel.app` 대신 `{{ROOM_API}}` 를 쓴다 (인증은 디스패처가 붙인다. 키를 찾거나 넣지 않는다).
+- 채팅방 API 주소는 공개 주소(ts.net 등) 대신 `{{ROOM_API}}` 를 쓴다 (인증은 디스패처가 붙인다. 키를 찾거나 넣지 않는다).
   맥락 조회는 스크래치패드 임시 폴더 아래에 `-o`로 받아 읽거나 한 번에 처리한다: `curl -s -o "$SCRATCH/ctx.json" "{{ROOM_API}}/api/messages/context?roomId=<room_id>&seq=<trigger_seq>"`
   obsidian-client.mjs 는 `--base-url {{ROOM_API}}` 를 붙인다 (`NODE_USE_ENV_PROXY=1` 은 필요 없다).
 - 작업 전에 대상 저장소를 `git -C "{{WORKDIR}}/<저장소>" fetch origin` 하고 최신 main 에서 `claude/<주제>` 브랜치를 새로 만든다. 없는 저장소는 클론하지 말고 건희에게 알린다.
