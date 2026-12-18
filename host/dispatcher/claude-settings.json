@@ -1,0 +1,11 @@
+{
+  "disableAllHooks": true,
+  "enabledPlugins": {
+    "supabase@synced": false,
+    "superpowers@synced": false,
+    "humanizer@synced": false,
+    "modern-web-guidance@synced": false,
+    "ponytail@synced": false,
+    "unslop@synced": false
+  }
+}
