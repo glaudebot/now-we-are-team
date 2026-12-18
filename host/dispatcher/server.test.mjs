@@ -191,3 +191,91 @@ test("/vercel 프록시: GET 만 Vercel 주소로 넘기고, 쓰기는 405", asy
     upstream.close();
   }
 });
+
+test("acquireSwapGate: idle 일 때 즉시 잡고 release 전까지 새 큐 작업을 보류하며 /health 에 reloading 표시", async () => {
+  const ran = [];
+  const { server, acquireSwapGate } = createDispatcher({
+    secret: SECRET,
+    agentKey: KEY,
+    roomApiBase: "http://127.0.0.1:1",
+    runJob: async (job) => {
+      ran.push(job.seq);
+      return { code: 0 };
+    },
+  });
+  const base = await listen(server);
+  try {
+    const release = await acquireSwapGate();
+    const h1 = await (await fetch(`${base}/health`)).json();
+    assert.equal(h1.reloading, true);
+
+    const r = await fetch(`${base}/fire`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${SECRET}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ room_id: ROOM, trigger_seq: 101 }),
+    });
+    assert.equal(r.status, 202);
+    await new Promise((res) => setTimeout(res, 30));
+    assert.deepEqual(ran, []); // 게이트가 잡혀 있어 아직 실행 안 됨
+
+    release();
+    release(); // 멱등 확인
+    await new Promise((res) => setTimeout(res, 30));
+    assert.deepEqual(ran, [101]);
+    const h2 = await (await fetch(`${base}/health`)).json();
+    assert.equal(h2.reloading, false);
+  } finally {
+    server.close();
+  }
+});
+
+test("acquireSwapGate: 실행 중인 작업이 끝나길 기다리고 다음 큐 작업 전에 게이트를 얻는다", async () => {
+  const events = [];
+  let releaseJob1;
+  const job1Gate = new Promise((r) => (releaseJob1 = r));
+  const { server, acquireSwapGate } = createDispatcher({
+    secret: SECRET,
+    agentKey: KEY,
+    roomApiBase: "http://127.0.0.1:1",
+    runJob: async (job) => {
+      events.push(`start:${job.seq}`);
+      if (job.seq === 201) await job1Gate;
+      events.push(`end:${job.seq}`);
+      return { code: 0 };
+    },
+  });
+  const base = await listen(server);
+  const fire = (seq) =>
+    fetch(`${base}/fire`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${SECRET}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ room_id: ROOM, trigger_seq: seq }),
+    });
+  try {
+    assert.equal((await fire(201)).status, 202);
+    assert.equal((await fire(202)).status, 202);
+    await new Promise((res) => setTimeout(res, 20));
+    assert.deepEqual(events, ["start:201"]);
+
+    let gateAcquired = false;
+    const gatePromise = acquireSwapGate().then((rel) => {
+      gateAcquired = true;
+      events.push("gate:acquired");
+      return rel;
+    });
+    await new Promise((res) => setTimeout(res, 20));
+    assert.equal(gateAcquired, false);
+
+    releaseJob1();
+    const release = await gatePromise;
+    await new Promise((res) => setTimeout(res, 30));
+    // 201 종료 후 202 가 시작되기 전에 게이트를 얻어야 한다
+    assert.deepEqual(events, ["start:201", "end:201", "gate:acquired"]);
+
+    release();
+    await new Promise((res) => setTimeout(res, 30));
+    assert.deepEqual(events, ["start:201", "end:201", "gate:acquired", "start:202", "end:202"]);
+  } finally {
+    server.close();
+  }
+});

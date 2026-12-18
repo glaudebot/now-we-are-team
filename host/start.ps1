@@ -46,7 +46,33 @@ if ($busy) {
   Write-Host "방 서버 시작: http://localhost:$Port (로그 $Log)"
 }
 
-# Funnel: --bg 설정은 tailscaled 서비스에 저장돼 재부팅 뒤에도 유지된다. 다시 불러도 같은 설정이라 안전하다
-tailscale funnel --bg $Port
-if ($LASTEXITCODE -ne 0) { throw "tailscale funnel 실패. MagicDNS·HTTPS·funnel 정책을 켰는지 확인해 주세요 (M1-1 문서 3번)." }
-tailscale funnel status
+# Funnel: --bg 설정은 tailscaled 서비스에 저장돼 재부팅 뒤에도 유지된다. 이미 포트 프록시가 열려 있으면 건드리지 않는다 (일반 권한에서도 안전)
+function Resolve-TailscaleExe {
+  $cmd = Get-Command tailscale -ErrorAction SilentlyContinue
+  if ($cmd -and $cmd.Source) { return $cmd.Source }
+  $fallback = Join-Path $env:ProgramFiles "Tailscale\tailscale.exe"
+  if (Test-Path $fallback) { return $fallback }
+  throw "tailscale 실행 파일을 찾지 못했어요. PATH 또는 '$fallback' 을 확인해 주세요."
+}
+
+$ts = Resolve-TailscaleExe
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+  $statusOut = & $ts funnel status 2>&1
+  $statusCode = $LASTEXITCODE
+} finally {
+  $ErrorActionPreference = $prevEap
+}
+$statusText = ($statusOut | Out-String)
+$alreadyOpen = ($statusCode -eq 0) -and ($statusText -match "Funnel on") -and ($statusText -match "proxy\s+http://(127\.0\.0\.1|localhost):$Port(\b|$)")
+
+if ($alreadyOpen) {
+  Write-Host "Tailscale Funnel 이 이미 포트 $Port 로 열려 있어 설정을 유지해요."
+} else {
+  & $ts funnel --bg $Port
+  if ($LASTEXITCODE -ne 0) {
+    throw "tailscale funnel 실패. 관리자 PowerShell 에서 실행했는지, MagicDNS·HTTPS·funnel 정책을 켰는지 확인해 주세요 (M1-1 문서 3번)."
+  }
+}
+& $ts funnel status

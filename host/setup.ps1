@@ -1,7 +1,8 @@
 ﻿# M1-1: 방 앱을 PC에 받아 빌드한다. 다시 실행하면 git pull 후 다시 빌드한다.
 param(
   [string]$RoomDir = "C:\dev\nwat-room",
-  [string]$Branch = "main"
+  [string]$Branch = "main",
+  [switch]$ForceCi
 )
 $ErrorActionPreference = "Stop"
 $EnvFile = Join-Path $PSScriptRoot ".env.local"
@@ -24,8 +25,21 @@ Copy-Item $EnvFile (Join-Path $RoomDir ".env.local") -Force
 
 Push-Location $RoomDir
 try {
-  npm ci
-  if ($LASTEXITCODE -ne 0) { throw "npm ci 실패" }
+  $lockPath = Join-Path $RoomDir "package-lock.json"
+  $nodeModulesDir = Join-Path $RoomDir "node_modules"
+  $hashFile = Join-Path $nodeModulesDir ".nwat-lock-hash"
+  $lockHash = if (Test-Path $lockPath) { (Get-FileHash $lockPath -Algorithm SHA256).Hash } else { "" }
+  $savedHash = if (Test-Path $hashFile) { (Get-Content $hashFile -Raw).Trim() } else { "" }
+
+  if (-not $ForceCi -and (Test-Path $nodeModulesDir) -and $lockHash -and ($savedHash -eq $lockHash)) {
+    Write-Host "package-lock.json 변경이 없어 npm ci 를 건너뛰어요."
+  } else {
+    npm ci
+    if ($LASTEXITCODE -ne 0) { throw "npm ci 실패" }
+    if ($lockHash -and (Test-Path $nodeModulesDir)) {
+      [System.IO.File]::WriteAllText($hashFile, $lockHash, [System.Text.UTF8Encoding]::new($false))
+    }
+  }
   npm run build
   if ($LASTEXITCODE -ne 0) { throw "npm run build 실패" }
 } finally { Pop-Location }
