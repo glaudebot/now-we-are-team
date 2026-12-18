@@ -68,6 +68,114 @@ export function buildPrompt(template, job, proxyBase) {
     .replaceAll("{{PAYLOAD}}", [`room_id: ${job.roomId}`, `trigger_seq: ${job.seq}`, `from: ${job.from}`].join("\n"));
 }
 
+export const DEFAULT_CLAUDE_MODEL = "sonnet";
+export const DEFAULT_CLAUDE_REVIEW_MODEL = "claude-opus-5-5";
+const MODEL_NAME_RE = /^[A-Za-z0-9._:@[\]-]+$/;
+
+/**
+ * 모델 설정값을 검증·정규화한다.
+ * - 비어 있으면 fallback 반환
+ * - default / none / off 이면 "" 반환 (--model 생략)
+ * - Windows shell:true 환경에서 메타문자 주입을 막기 위해 허용 문자만 받는다
+ */
+export function normalizeModelOption(raw, fallback = "") {
+  if (raw === undefined || String(raw).trim() === "") return fallback;
+  const v = String(raw).trim();
+  if (/^(?:default|none|off)$/i.test(v)) return "";
+  if (!MODEL_NAME_RE.test(v)) throw new Error(`잘못된 모델 이름이에요: ${v}`);
+  return v;
+}
+
+/** 기본 CLI 인자에 --model 을 안전하게 붙인다 */
+export function buildClaudeArgs(baseArgs, model) {
+  return model ? [...baseArgs, "--model", model] : [...baseArgs];
+}
+
+const EXCLUDED_REVIEW_TRIGGER_KINDS = new Set([
+  "review_result",
+  "deploy_done",
+  "deploy_failed",
+  "deploy_skipped",
+  "obsidian_deploy_sync",
+  "deploy_plan_sync",
+  "deploy_request",
+]);
+const AGY_BRANCH_RE = /\bagy\/[A-Za-z0-9._/-]+/;
+const AGY_CODE_CUE_RE = /(?:브랜치|커밋|push|푸시|반영|수정|리뷰|review)/i;
+const REVIEW_REQUEST_RE = /(?:코드\s*리뷰|재리뷰|리뷰\s*(?:부탁|요청|해주|해\s*주|다시|확인)|code\s*review|please\s+review)/i;
+const REVIEW_WORD_RE = /(?:코드\s*리뷰|재리뷰|리뷰|\breview\b)/i;
+const USER_AGY_MENTION_RE = /(?:\bagy\b|아기|에이지와이)/i;
+const USER_REVIEW_ASK_RE = /(?:코드\s*리뷰|재리뷰|리뷰\s*(?:해|부탁|요청|좀)|code\s*review)/i;
+
+/** 트리거 메시지가 Agy 코드리뷰(또는 재리뷰) 요청인지 판별한다 */
+export function isAgyCodeReviewTrigger(message) {
+  if (!message || typeof message !== "object") return false;
+  const senderType = typeof message.sender_type === "string" ? message.sender_type.toLowerCase() : "";
+  const senderName = typeof message.sender_name === "string" ? message.sender_name.toLowerCase() : "";
+  const isAgySender = senderType === "agy" || (!senderType && senderName === "agy");
+  const isUserSender = senderType === "user";
+  const kind = typeof message.metadata?.kind === "string" ? message.metadata.kind : "";
+  const content = typeof message.content === "string" ? message.content : "";
+
+  if (EXCLUDED_REVIEW_TRIGGER_KINDS.has(kind)) return false;
+
+  if (kind === "review_request") {
+    return isAgySender || (typeof message.metadata?.branch === "string" && message.metadata.branch.startsWith("agy/"));
+  }
+
+  if (isAgySender) {
+    if (AGY_BRANCH_RE.test(content) && AGY_CODE_CUE_RE.test(content)) return true;
+    return REVIEW_REQUEST_RE.test(content);
+  }
+
+  if (isUserSender) {
+    if (AGY_BRANCH_RE.test(content) && REVIEW_WORD_RE.test(content)) return true;
+    return USER_AGY_MENTION_RE.test(content) && USER_REVIEW_ASK_RE.test(content);
+  }
+
+  return false;
+}
+
+/** 방 API에서 트리거 메시지 1건을 조회한다. 실패 시 null 반환 (절대 throw하지 않음) */
+export function makeTriggerFetcher({ roomApiBase, agentKey, fetchFn = fetch, timeoutMs = 3_000 }) {
+  const base = roomApiBase.replace(/\/+$/, "");
+  return async (job) => {
+    try {
+      const afterSeq = Math.max(0, job.seq - 1);
+      const url = `${base}/api/messages?roomId=${encodeURIComponent(job.roomId)}&after_seq=${afterSeq}&limit=1`;
+      const res = await fetchFn(url, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${agentKey}` },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!res.ok) return null;
+      const json = await res.json().catch(() => null);
+      const list = Array.isArray(json?.messages) ? json.messages : [];
+      return list.find((m) => m?.seq === job.seq) ?? null;
+    } catch {
+      return null;
+    }
+  };
+}
+
+/** 트리거 성격에 따라 실행 모델을 고른다 */
+export function makeModelResolver({ defaultModel, reviewModel, fetchTrigger, log }) {
+  return async (job) => {
+    if (!reviewModel || reviewModel === defaultModel) {
+      return { model: defaultModel, reason: "default" };
+    }
+    const msg = await fetchTrigger(job);
+    if (!msg) {
+      log?.(`모델 판별 조회 실패 #${job.seq} → 기본 모델(${defaultModel || "CLI 기본"})`);
+      return { model: defaultModel, reason: "fallback" };
+    }
+    if (isAgyCodeReviewTrigger(msg)) {
+      return { model: reviewModel, reason: "agy_review" };
+    }
+    return { model: defaultModel, reason: "default" };
+  };
+}
+
 /**
  * 디스패처 본체. 테스트에서 runJob 을 바꿔 끼운다.
  * opts: { secret, agentKey, roomApiBase, port, log, runJob(job) → Promise<{code, timedOut}>, onFail(job, result) }
@@ -208,11 +316,17 @@ export function createDispatcher(opts) {
 }
 
 /** 실제 실행: 작업 폴더에서 claude -p (프롬프트는 stdin). 시간 초과면 프로세스 트리째 끈다 */
-export function makeClaudeRunner({ bin, args, cwd, timeoutMs, template, proxyBase, logFile, childEnv }) {
-  return (job) =>
-    new Promise((resolveRun) => {
+export function makeClaudeRunner({ bin, args, cwd, timeoutMs, template, proxyBase, logFile, childEnv, resolveModel, log }) {
+  return async (job) => {
+    let runArgs = args;
+    if (resolveModel) {
+      const { model, reason } = await resolveModel(job);
+      runArgs = buildClaudeArgs(args, model);
+      log?.(`실행 #${job.seq} 모델 ${model || "CLI 기본"}${reason === "agy_review" ? " (Agy 코드리뷰)" : ""}`);
+    }
+    return await new Promise((resolveRun) => {
       const win = process.platform === "win32";
-      const child = spawn(bin, args, { cwd, env: childEnv, shell: win, windowsHide: true });
+      const child = spawn(bin, runArgs, { cwd, env: childEnv, shell: win, windowsHide: true });
       let timedOut = false;
       const timer = setTimeout(() => {
         timedOut = true;
@@ -237,6 +351,7 @@ export function makeClaudeRunner({ bin, args, cwd, timeoutMs, template, proxyBas
       });
       child.stdin.end(buildPrompt(template, job, proxyBase));
     });
+  };
 }
 
 /** Agy 워커 깨움 (M1-3): 워커의 127.0.0.1 /wake 에 같은 비밀로 넘긴다. 2초 안에 202 면 true */
@@ -306,6 +421,17 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     console.error(`AGY_WAKE_URL 은 http://127.0.0.1:<포트> 만 돼요 (지금 ${agyWakeUrl}).`);
     process.exit(1);
   }
+  let defaultModel;
+  let reviewModel;
+  try {
+    defaultModel = normalizeModelOption(env.CLAUDE_MODEL, DEFAULT_CLAUDE_MODEL);
+    reviewModel = normalizeModelOption(env.CLAUDE_REVIEW_MODEL, DEFAULT_CLAUDE_REVIEW_MODEL);
+  } catch (e) {
+    console.error(e instanceof Error ? e.message : String(e));
+    process.exit(1);
+  }
+  const fetchTrigger = makeTriggerFetcher({ roomApiBase, agentKey: env.AGENT_KEY_CLAUDE });
+  const resolveModel = makeModelResolver({ defaultModel, reviewModel, fetchTrigger, log });
   // 자식 claude 에는 방 키·비밀을 넘기지 않는다 (process.env 에는 원래 없음: .env.local 은 따로 읽음)
   const childEnv = { ...process.env };
   const vercelApiBase = (env.VERCEL_API_BASE || "https://we-are-not-a-team.vercel.app").replace(/\/+$/, "");
@@ -325,6 +451,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       proxyBase,
       logFile,
       childEnv,
+      resolveModel,
+      log,
     }),
     onFail: makeFailReporter({ roomApiBase, agentKey: env.AGENT_KEY_CLAUDE }),
     wakeAgy: makeAgyWaker({ url: agyWakeUrl, secret: env.DISPATCHER_SECRET }),
@@ -364,7 +492,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   }
 
   server.listen(port, "127.0.0.1", () => {
-    log(`디스패처 시작 127.0.0.1:${port} → 방 ${roomApiBase}, 작업 폴더 ${workdir}, Agy 깨움 ${agyWakeUrl}`);
+    log(
+      `디스패처 시작 127.0.0.1:${port} → 방 ${roomApiBase}, 작업 폴더 ${workdir}, Agy 깨움 ${agyWakeUrl}, 모델 기본=${defaultModel || "CLI 기본"} / Agy리뷰=${reviewModel || "CLI 기본"}`,
+    );
     if (autoReloader) {
       autoReloader.start();
       log(`방 서버 자동 리로드 감시: ${roomDir} (${roomBranch}, ${reloadIntervalSec}초 간격)`);

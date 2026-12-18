@@ -2,7 +2,21 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { createDispatcher, parseEnvFile, parseFire, buildPrompt, makeClaudeRunner, makeAgyWaker } from "./server.mjs";
+import {
+  createDispatcher,
+  parseEnvFile,
+  parseFire,
+  buildPrompt,
+  makeClaudeRunner,
+  makeAgyWaker,
+  DEFAULT_CLAUDE_MODEL,
+  DEFAULT_CLAUDE_REVIEW_MODEL,
+  normalizeModelOption,
+  buildClaudeArgs,
+  isAgyCodeReviewTrigger,
+  makeTriggerFetcher,
+  makeModelResolver,
+} from "./server.mjs";
 
 const SECRET = "s".repeat(32);
 const KEY = "k".repeat(32);
@@ -278,4 +292,228 @@ test("acquireSwapGate: 실행 중인 작업이 끝나길 기다리고 다음 큐
   } finally {
     server.close();
   }
+});
+
+test("normalizeModelOption · buildClaudeArgs: 기본값·default 생략·인자 검증", () => {
+  assert.equal(normalizeModelOption(undefined, DEFAULT_CLAUDE_MODEL), "sonnet");
+  assert.equal(normalizeModelOption("   ", DEFAULT_CLAUDE_REVIEW_MODEL), "claude-opus-5-5");
+  assert.equal(normalizeModelOption("default", "sonnet"), "");
+  assert.equal(normalizeModelOption("NONE", "sonnet"), "");
+  assert.equal(normalizeModelOption("off", "sonnet"), "");
+  assert.equal(normalizeModelOption("claude-sonnet-4-6[1m]", "sonnet"), "claude-sonnet-4-6[1m]");
+  assert.throws(() => normalizeModelOption("sonnet & calc", "sonnet"));
+  assert.throws(() => normalizeModelOption("sonnet;rm", "sonnet"));
+  assert.throws(() => normalizeModelOption("sonnet opus", "sonnet"));
+
+  assert.deepEqual(buildClaudeArgs(["-p"], "sonnet"), ["-p", "--model", "sonnet"]);
+  assert.deepEqual(buildClaudeArgs(["-p"], ""), ["-p"]);
+});
+
+test("isAgyCodeReviewTrigger: Agy 코드리뷰만 true, 일반/QA/리뷰결과/회의는 false", () => {
+  // Agy 리뷰 요청 (#3838 형태)
+  assert.equal(
+    isAgyCodeReviewTrigger({
+      sender_type: "agy",
+      content: "@claude #3720 승인 범위에 맞춰 `agy/remove-gemini-api` 브랜치에 push했습니다. 코드 리뷰 부탁합니다.",
+    }),
+    true,
+  );
+  // Agy 2차 재리뷰 요청 (브랜치명 생략)
+  assert.equal(
+    isAgyCodeReviewTrigger({
+      sender_type: "agy",
+      content: "@claude 지적하신 부분 고쳐서 다시 push했습니다. 재리뷰 부탁합니다.",
+    }),
+    true,
+  );
+  // 명시적 review_request 메타데이터
+  assert.equal(
+    isAgyCodeReviewTrigger({
+      sender_type: "agy",
+      content: "@claude 확인 부탁합니다.",
+      metadata: { kind: "review_request", branch: "agy/fix-1" },
+    }),
+    true,
+  );
+  assert.equal(
+    isAgyCodeReviewTrigger({
+      sender_type: "system",
+      content: "@claude",
+      metadata: { kind: "review_request", branch: "agy/fix-1" },
+    }),
+    true,
+  );
+  // Agy가 Claude 코드를 리뷰한 결과는 제외
+  assert.equal(
+    isAgyCodeReviewTrigger({
+      sender_type: "agy",
+      content: "@claude 코드 리뷰 결과입니다. 브랜치 agy/something 이 아니라 claude/feat 리뷰입니다.",
+      metadata: { kind: "review_result" },
+    }),
+    false,
+  );
+  // deploy_done 등 배포 메타데이터 제외
+  assert.equal(
+    isAgyCodeReviewTrigger({
+      sender_type: "agy",
+      content: "배포 완료 — agy/remove-gemini-api 반영 끝",
+      metadata: { kind: "deploy_done" },
+    }),
+    false,
+  );
+  // Agy의 QA 실패 인계 / 회의 인계는 false
+  assert.equal(
+    isAgyCodeReviewTrigger({
+      sender_type: "agy",
+      content: "@claude QA 실패 항목을 넘깁니다. claude/fix-1 브랜치 확인해 주세요.",
+    }),
+    false,
+  );
+  assert.equal(
+    isAgyCodeReviewTrigger({
+      sender_type: "agy",
+      content: "@claude 회의 2단계 수정안 넘깁니다.",
+    }),
+    false,
+  );
+  // 건희의 Agy 코드리뷰 지시
+  assert.equal(
+    isAgyCodeReviewTrigger({
+      sender_type: "user",
+      content: "@claude agy/foo 브랜치 코드 리뷰해줘",
+    }),
+    true,
+  );
+  assert.equal(
+    isAgyCodeReviewTrigger({
+      sender_type: "user",
+      content: "@claude Agy 코드 리뷰해줘",
+    }),
+    true,
+  );
+  // 건희의 일반 구현/배포 요청은 false
+  assert.equal(
+    isAgyCodeReviewTrigger({
+      sender_type: "user",
+      content: "@claude agy/foo 브랜치 main에 배포해줘",
+    }),
+    false,
+  );
+  assert.equal(
+    isAgyCodeReviewTrigger({
+      sender_type: "user",
+      content: "@claude 1,2번 진행하자",
+    }),
+    false,
+  );
+  // Pickle / Muse 등 다른 발신자는 false
+  assert.equal(
+    isAgyCodeReviewTrigger({
+      sender_type: "pickle",
+      content: "@claude agy/foo 코드 리뷰 결과 정리했어요",
+    }),
+    false,
+  );
+});
+
+test("makeTriggerFetcher: GET /api/messages 조회, seq 일치 시 반환, 오류·불일치는 null", async () => {
+  let seen;
+  let mode = "match";
+  const roomServer = createServer((req, res) => {
+    seen = { url: req.url, auth: req.headers.authorization };
+    if (mode === "error") {
+      res.writeHead(500);
+      res.end("err");
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (mode === "mismatch") {
+      res.end(JSON.stringify({ messages: [{ seq: 99, sender_type: "agy", content: "x" }] }));
+      return;
+    }
+    res.end(JSON.stringify({ messages: [{ seq: 42, sender_type: "agy", content: "agy/a 리뷰 부탁" }] }));
+  });
+  const base = await listen(roomServer);
+  try {
+    const fetchTrigger = makeTriggerFetcher({ roomApiBase: base, agentKey: KEY });
+    const ok = await fetchTrigger({ roomId: ROOM, seq: 42, from: "Agy" });
+    assert.equal(seen.url, `/api/messages?roomId=${encodeURIComponent(ROOM)}&after_seq=41&limit=1`);
+    assert.equal(seen.auth, `Bearer ${KEY}`);
+    assert.equal(ok?.seq, 42);
+
+    mode = "mismatch";
+    assert.equal(await fetchTrigger({ roomId: ROOM, seq: 42, from: "Agy" }), null);
+
+    mode = "error";
+    assert.equal(await fetchTrigger({ roomId: ROOM, seq: 42, from: "Agy" }), null);
+
+    const dead = makeTriggerFetcher({ roomApiBase: "http://127.0.0.1:1", agentKey: KEY });
+    assert.equal(await dead({ roomId: ROOM, seq: 42, from: "Agy" }), null);
+  } finally {
+    roomServer.close();
+  }
+});
+
+test("makeModelResolver: Agy 코드리뷰만 reviewModel, 일반·조회실패는 defaultModel, 동일 모델이면 조회 생략", async () => {
+  const logs = [];
+  let fetchCalls = 0;
+  let nextMsg = { seq: 10, sender_type: "agy", content: "@claude agy/feat 리뷰 부탁합니다." };
+  const resolver = makeModelResolver({
+    defaultModel: DEFAULT_CLAUDE_MODEL,
+    reviewModel: DEFAULT_CLAUDE_REVIEW_MODEL,
+    fetchTrigger: async () => {
+      fetchCalls += 1;
+      return nextMsg;
+    },
+    log: (m) => logs.push(m),
+  });
+
+  assert.deepEqual(await resolver({ roomId: ROOM, seq: 10, from: "Agy" }), {
+    model: "claude-opus-5-5",
+    reason: "agy_review",
+  });
+  nextMsg = { seq: 11, sender_type: "user", content: "@claude 기능 구현해줘" };
+  assert.deepEqual(await resolver({ roomId: ROOM, seq: 11, from: "건희" }), {
+    model: "sonnet",
+    reason: "default",
+  });
+  nextMsg = null;
+  assert.deepEqual(await resolver({ roomId: ROOM, seq: 12, from: "건희" }), {
+    model: "sonnet",
+    reason: "fallback",
+  });
+  assert.equal(fetchCalls, 3);
+  assert.equal(logs.length, 1);
+
+  const sameResolver = makeModelResolver({
+    defaultModel: "sonnet",
+    reviewModel: "sonnet",
+    fetchTrigger: async () => {
+      throw new Error("should not be called");
+    },
+  });
+  assert.deepEqual(await sameResolver({ roomId: ROOM, seq: 13, from: "Agy" }), {
+    model: "sonnet",
+    reason: "default",
+  });
+});
+
+test("makeClaudeRunner + resolveModel: 실제 --model 인자 전달 확인", async () => {
+  const runner = makeClaudeRunner({
+    bin: "node",
+    args: ["-e", "process.exit(process.argv.includes(process.env.EXPECT_MODEL)?0:2)", "--"],
+    cwd: process.cwd(),
+    timeoutMs: 5000,
+    template: "{{PAYLOAD}}",
+    proxyBase: "x",
+    childEnv: { ...process.env, EXPECT_MODEL: "claude-opus-5-5" },
+    resolveModel: async (job) => ({
+      model: job.seq === 1 ? "claude-opus-5-5" : "sonnet",
+      reason: job.seq === 1 ? "agy_review" : "default",
+    }),
+  });
+  const r1 = await runner({ roomId: ROOM, seq: 1, from: "Agy" });
+  assert.equal(r1.code, 0);
+  const r2 = await runner({ roomId: ROOM, seq: 2, from: "건희" });
+  assert.equal(r2.code, 2);
 });
