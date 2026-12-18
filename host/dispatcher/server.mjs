@@ -10,7 +10,10 @@
 //
 // 127.0.0.1 에만 연다 (Funnel·LAN 에 안 엶). 같은 PC 의 방 서버만 부른다.
 import { createServer } from "node:http";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 import { appendFileSync, mkdirSync, readFileSync, existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -63,9 +66,10 @@ export function parseFire(body) {
 }
 
 /** 프롬프트 틀(prompt.md)에 깨움 값을 넣는다 */
-export function buildPrompt(template, job, proxyBase) {
+export function buildPrompt(template, job, proxyBase, workdir = "") {
   return template
     .replaceAll("{{ROOM_API}}", proxyBase)
+    .replaceAll("{{WORKDIR}}", workdir)
     .replaceAll("{{PAYLOAD}}", [`room_id: ${job.roomId}`, `trigger_seq: ${job.seq}`, `from: ${job.from}`].join("\n"));
 }
 
@@ -87,9 +91,130 @@ export function normalizeModelOption(raw, fallback = "") {
   return v;
 }
 
+/**
+ * 방 Claude 기본 인자. 묻지 않고 돌고, claude.ai 커넥터·MCP(--strict-mcp-config),
+ * 슬래시 명령·스킬 목록(--disable-slash-commands), 동기화 플러그인·훅(claude-settings.json)을 끈다.
+ */
+export function baseClaudeArgs(permissionMode, settingsPath) {
+  return [
+    "-p",
+    "--permission-mode",
+    permissionMode || "bypassPermissions",
+    "--strict-mcp-config",
+    "--disable-slash-commands",
+    "--settings",
+    settingsPath,
+  ];
+}
+
 /** 기본 CLI 인자에 --model 을 안전하게 붙인다 */
 export function buildClaudeArgs(baseArgs, model) {
   return model ? [...baseArgs, "--model", model] : [...baseArgs];
+}
+
+/**
+ * 트리거가 사용자가 배포 대기 카드의 "반영" 버튼을 눌러 보낸 승인인지 판별한다.
+ * scripts/claude-deploy.mjs 의 isClaudeDeployApproval 과 같은 조건.
+ */
+export function isClaudeDeployApprovalTrigger(message) {
+  if (!message || typeof message !== "object") return false;
+  if (message.sender_type !== "user") return false;
+  if (message.metadata?.kind !== "approval_decision") return false;
+  if (message.metadata?.decision !== "approved") return false;
+  if (message.metadata?.action !== "deploy") return false;
+  if (!Number.isInteger(message.reply_to_seq) || message.reply_to_seq <= 0) return false;
+  const mentions = Array.isArray(message.mentions) ? message.mentions : [];
+  return mentions.includes("claude");
+}
+
+/** claude-deploy.mjs stdout 마지막 JSON 한 줄을 파싱한다 */
+export function parseLastJsonLine(text) {
+  const lines = String(text || "").split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i].trim();
+    if (!line.startsWith("{")) continue;
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+    } catch {
+      // ignore non-JSON lines
+    }
+  }
+  return null;
+}
+
+/**
+ * 반영 승인(#N deploy)을 Claude LLM 없이 scripts/claude-deploy.mjs 로 직접 실행한다 (0토큰).
+ * 스크립트가 방에 deploy_done / deploy_failed 를 이미 올렸거나 중복으로 건너뛰면 code: 0 으로 처리해
+ * createDispatcher 의 onFail 중복 답장을 막는다. 스크립트 자체가 실행 실패(종료 코드 2 등)하면 그대로 실패 반환.
+ */
+export function makeDirectDeployRunner({
+  nodeBin = process.execPath,
+  scriptPath,
+  cwd,
+  proxyBase,
+  timeoutMs = 30 * 60_000,
+  logFile,
+  childEnv,
+  log,
+  syncRepo,
+}) {
+  return async (job) => {
+    if (!existsSync(scriptPath)) {
+      log?.(`직접 반영 스크립트 없음 (${scriptPath}) → Claude 세션으로 넘김`);
+      return { fallbackToClaude: true };
+    }
+    if (syncRepo) {
+      await syncRepo().catch((e) => {
+        log?.(`직접 반영 전 repo 동기화 건너뜀: ${e instanceof Error ? e.message : e}`);
+      });
+    }
+    return await new Promise((resolveRun) => {
+      const win = process.platform === "win32";
+      const child = spawn(
+        nodeBin,
+        [scriptPath, "--room", job.roomId, "--seq", String(job.seq), "--base-url", proxyBase],
+        { cwd, env: childEnv, shell: false, windowsHide: true },
+      );
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        if (win) spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true });
+        else child.kill("SIGKILL");
+      }, timeoutMs);
+      let stdout = "";
+      let stderrTail = "";
+      child.stdout.on("data", (d) => {
+        stdout = (stdout + d.toString("utf8")).slice(-8000);
+      });
+      child.stderr.on("data", (d) => {
+        stderrTail = (stderrTail + d.toString("utf8")).slice(-4000);
+      });
+      child.on("error", (e) => {
+        clearTimeout(timer);
+        resolveRun({ code: -1, error: e.message, via: "direct-deploy" });
+      });
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        const parsed = parseLastJsonLine(stdout);
+        const tail = [stdout.trim(), stderrTail.trim()].filter(Boolean).join("\n").slice(-2000);
+        if (logFile && tail) appendFileSync(logFile, `--- #${job.seq} 직접 반영 출력\n${tail}\n`);
+        log?.(
+          `직접 반영 #${job.seq} 종료 코드 ${code ?? -1} ok=${parsed?.ok ?? "-"} kind=${parsed?.kind ?? "-"} seq=${parsed?.seq ?? "-"}`,
+        );
+        if (code === 0) {
+          resolveRun({ code: 0, timedOut: false, via: "direct-deploy" });
+          return;
+        }
+        // claude-deploy.mjs 가 방에 deploy_failed 를 이미 올렸거나 중복 건너뛰기(skipped: true) 했으면 onFail 중복 답장을 막는다.
+        if (!timedOut && parsed && (parsed.seq != null || parsed.skipped === true)) {
+          resolveRun({ code: 0, timedOut: false, via: "direct-deploy", deployFailed: !parsed.ok });
+          return;
+        }
+        resolveRun({ code: code ?? -1, timedOut, via: "direct-deploy" });
+      });
+    });
+  };
 }
 
 const EXCLUDED_REVIEW_TRIGGER_KINDS = new Set([
@@ -161,11 +286,11 @@ export function makeTriggerFetcher({ roomApiBase, agentKey, fetchFn = fetch, tim
 
 /** 트리거 성격에 따라 실행 모델을 고른다 */
 export function makeModelResolver({ defaultModel, reviewModel, fetchTrigger, log }) {
-  return async (job) => {
+  return async (job, prefetchedTrigger) => {
     if (!reviewModel || reviewModel === defaultModel) {
       return { model: defaultModel, reason: "default" };
     }
-    const msg = await fetchTrigger(job);
+    const msg = prefetchedTrigger !== undefined ? prefetchedTrigger : await fetchTrigger(job);
     if (!msg) {
       log?.(`모델 판별 조회 실패 #${job.seq} → 기본 모델(${defaultModel || "CLI 기본"})`);
       return { model: defaultModel, reason: "fallback" };
@@ -316,12 +441,34 @@ export function createDispatcher(opts) {
   return { server, acquireSwapGate, state: () => ({ running, queue: [...queue], reloading: swapHeld }) };
 }
 
-/** 실제 실행: 작업 폴더에서 claude -p (프롬프트는 stdin). 시간 초과면 프로세스 트리째 끈다 */
-export function makeClaudeRunner({ bin, args, cwd, timeoutMs, template, proxyBase, logFile, childEnv, resolveModel, log }) {
+/** 실제 실행: 반영 승인은 LLM 없이 직접 실행하고, 나머지는 작업 폴더에서 claude -p (프롬프트는 stdin). 시간 초과면 프로세스 트리째 끈다 */
+export function makeClaudeRunner({
+  bin,
+  args,
+  cwd,
+  timeoutMs,
+  template,
+  proxyBase,
+  logFile,
+  childEnv,
+  resolveModel,
+  fetchTrigger,
+  runDirectDeploy,
+  log,
+}) {
   return async (job) => {
+    let prefetchedTrigger;
+    if (fetchTrigger && runDirectDeploy) {
+      prefetchedTrigger = await fetchTrigger(job);
+      if (isClaudeDeployApprovalTrigger(prefetchedTrigger)) {
+        log?.(`직접 반영 #${job.seq} (LLM 생략, 0토큰)`);
+        const direct = await runDirectDeploy(job, prefetchedTrigger);
+        if (!direct?.fallbackToClaude) return direct;
+      }
+    }
     let runArgs = args;
     if (resolveModel) {
-      const { model, reason } = await resolveModel(job);
+      const { model, reason } = await resolveModel(job, prefetchedTrigger);
       runArgs = buildClaudeArgs(args, model);
       log?.(`실행 #${job.seq} 모델 ${model || "CLI 기본"}${reason === "agy_review" ? " (Agy 코드리뷰)" : ""}`);
     }
@@ -350,7 +497,7 @@ export function makeClaudeRunner({ bin, args, cwd, timeoutMs, template, proxyBas
         if (logFile) appendFileSync(logFile, `--- #${job.seq} 출력 끝부분\n${tail}\n`);
         resolveRun({ code: code ?? -1, timedOut });
       });
-      child.stdin.end(buildPrompt(template, job, proxyBase));
+      child.stdin.end(buildPrompt(template, job, proxyBase, cwd));
     });
   };
 }
@@ -436,6 +583,31 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   // 자식 claude 에는 방 키·비밀을 넘기지 않는다 (process.env 에는 원래 없음: .env.local 은 따로 읽음)
   const childEnv = { ...process.env };
   const vercelApiBase = (env.VERCEL_API_BASE || "https://we-are-not-a-team.vercel.app").replace(/\/+$/, "");
+  const claudeTimeoutMs = Number(env.CLAUDE_TIMEOUT_MIN || 30) * 60_000;
+  const deployRepoDir = join(workdir, "we-are-not-a-team");
+  const deployScriptPath = join(deployRepoDir, "scripts", "claude-deploy.mjs");
+  const runDirectDeploy = makeDirectDeployRunner({
+    scriptPath: deployScriptPath,
+    cwd: workdir,
+    proxyBase,
+    timeoutMs: claudeTimeoutMs,
+    logFile,
+    childEnv,
+    log,
+    syncRepo: async () => {
+      const { stdout: branch } = await execFileAsync(
+        "git",
+        ["-C", deployRepoDir, "rev-parse", "--abbrev-ref", "HEAD"],
+        { timeout: 10_000, windowsHide: true },
+      );
+      if (branch.trim() === "main") {
+        await execFileAsync("git", ["-C", deployRepoDir, "pull", "--ff-only"], {
+          timeout: 10_000,
+          windowsHide: true,
+        });
+      }
+    },
+  });
   const { server, acquireSwapGate } = createDispatcher({
     secret: env.DISPATCHER_SECRET,
     agentKey: env.AGENT_KEY_CLAUDE,
@@ -445,14 +617,16 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     runJob: makeClaudeRunner({
       bin: env.CLAUDE_BIN || "claude",
       // 클라우드 예약 세션처럼 묻지 않고 돈다. main 반영은 건희 반영 버튼 승인 때만 (prompt.md·CLAUDE_AGENT.md 5번)
-      args: ["-p", "--permission-mode", env.CLAUDE_PERMISSION_MODE || "bypassPermissions"],
+      args: baseClaudeArgs(env.CLAUDE_PERMISSION_MODE, join(HERE, "claude-settings.json")),
       cwd: workdir,
-      timeoutMs: Number(env.CLAUDE_TIMEOUT_MIN || 30) * 60_000,
+      timeoutMs: claudeTimeoutMs,
       template: readFileSync(join(HERE, "prompt.md"), "utf8"),
       proxyBase,
       logFile,
       childEnv,
       resolveModel,
+      fetchTrigger,
+      runDirectDeploy,
       log,
     }),
     onFail: makeFailReporter({ roomApiBase, agentKey: env.AGENT_KEY_CLAUDE }),

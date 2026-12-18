@@ -2,6 +2,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   createDispatcher,
   parseEnvFile,
@@ -13,6 +16,10 @@ import {
   DEFAULT_CLAUDE_REVIEW_MODEL,
   normalizeModelOption,
   buildClaudeArgs,
+  baseClaudeArgs,
+  isClaudeDeployApprovalTrigger,
+  parseLastJsonLine,
+  makeDirectDeployRunner,
   isAgyCodeReviewTrigger,
   makeTriggerFetcher,
   makeModelResolver,
@@ -516,4 +523,165 @@ test("makeClaudeRunner + resolveModel: 실제 --model 인자 전달 확인", asy
   assert.equal(r1.code, 0);
   const r2 = await runner({ roomId: ROOM, seq: 2, from: "건희" });
   assert.equal(r2.code, 2);
+});
+
+test("baseClaudeArgs: 커넥터·MCP·슬래시명령·플러그인/훅 차단 인자를 붙인다", () => {
+  assert.deepEqual(baseClaudeArgs(undefined, "s.json"), [
+    "-p",
+    "--permission-mode",
+    "bypassPermissions",
+    "--strict-mcp-config",
+    "--disable-slash-commands",
+    "--settings",
+    "s.json",
+  ]);
+  assert.equal(baseClaudeArgs("acceptEdits", "s.json")[2], "acceptEdits");
+});
+
+test("buildPrompt: {{WORKDIR}} 치환 및 미전달 호환", () => {
+  const p = buildPrompt("w={{WORKDIR}} api={{ROOM_API}}\n{{PAYLOAD}}", { roomId: ROOM, seq: 9, from: "건희" }, "http://127.0.0.1:3101/room", "C:\\dev\\claude");
+  assert.match(p, /w=C:\\dev\\claude api=http:\/\/127\.0\.0\.1:3101\/room/);
+  const pNoWd = buildPrompt("w={{WORKDIR}}", { roomId: ROOM, seq: 9, from: "건희" }, "http://127.0.0.1:3101/room");
+  assert.equal(pNoWd, "w=");
+});
+
+test("isClaudeDeployApprovalTrigger: 사용자 deploy 승인 + @claude 멘션만 true", () => {
+  const base = {
+    sender_type: "user",
+    reply_to_seq: 3890,
+    mentions: ["claude"],
+    metadata: { kind: "approval_decision", decision: "approved", action: "deploy" },
+  };
+  assert.equal(isClaudeDeployApprovalTrigger(base), true);
+  assert.equal(isClaudeDeployApprovalTrigger({ ...base, sender_type: "agy" }), false);
+  assert.equal(isClaudeDeployApprovalTrigger({ ...base, metadata: { ...base.metadata, action: "merge" } }), false);
+  assert.equal(isClaudeDeployApprovalTrigger({ ...base, metadata: { ...base.metadata, decision: "rejected" } }), false);
+  assert.equal(isClaudeDeployApprovalTrigger({ ...base, reply_to_seq: null }), false);
+  assert.equal(isClaudeDeployApprovalTrigger({ ...base, mentions: ["agy"] }), false);
+  assert.equal(isClaudeDeployApprovalTrigger(null), false);
+});
+
+test("parseLastJsonLine: 마지막 JSON 객체만 파싱하고 없으면 null", () => {
+  assert.deepEqual(parseLastJsonLine("log line\n{\"ok\":true,\"kind\":\"deploy_done\",\"seq\":100}\n"), {
+    ok: true,
+    kind: "deploy_done",
+    seq: 100,
+  });
+  assert.deepEqual(parseLastJsonLine("[1,2,3]\nnot json"), null);
+  assert.equal(parseLastJsonLine(""), null);
+});
+
+test("makeDirectDeployRunner: 성공 / deploy_failed 게시 후 종료1 / 미게시 종료2 구분", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "direct-deploy-test-"));
+  const scriptPath = join(dir, "mock-deploy.mjs");
+  try {
+    writeFileSync(
+      scriptPath,
+      `const mode = process.env.MOCK_MODE;
+if (mode === "ok") {
+  console.log(JSON.stringify({ ok: true, kind: "deploy_done", seq: 123 }));
+  process.exit(0);
+}
+if (mode === "posted_fail") {
+  console.log(JSON.stringify({ ok: false, kind: "deploy_failed", seq: 124 }));
+  process.exit(1);
+}
+console.error("fatal arg error");
+process.exit(2);
+`,
+      "utf8",
+    );
+
+    const okRunner = makeDirectDeployRunner({
+      scriptPath,
+      cwd: dir,
+      proxyBase: "http://127.0.0.1:3101/room",
+      childEnv: { ...process.env, MOCK_MODE: "ok" },
+    });
+    assert.deepEqual(await okRunner({ roomId: ROOM, seq: 1, from: "건희" }), {
+      code: 0,
+      timedOut: false,
+      via: "direct-deploy",
+    });
+
+    const postedFailRunner = makeDirectDeployRunner({
+      scriptPath,
+      cwd: dir,
+      proxyBase: "http://127.0.0.1:3101/room",
+      childEnv: { ...process.env, MOCK_MODE: "posted_fail" },
+    });
+    assert.deepEqual(await postedFailRunner({ roomId: ROOM, seq: 2, from: "건희" }), {
+      code: 0,
+      timedOut: false,
+      via: "direct-deploy",
+      deployFailed: true,
+    });
+
+    const crashRunner = makeDirectDeployRunner({
+      scriptPath,
+      cwd: dir,
+      proxyBase: "http://127.0.0.1:3101/room",
+      childEnv: { ...process.env, MOCK_MODE: "crash" },
+    });
+    assert.deepEqual(await crashRunner({ roomId: ROOM, seq: 3, from: "건희" }), {
+      code: 2,
+      timedOut: false,
+      via: "direct-deploy",
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("makeClaudeRunner: deploy 승인은 claude 미기동·직접 실행, 일반 트리거는 fetchTrigger 1회 재사용", async () => {
+  let fetchCount = 0;
+  let directCount = 0;
+  let currentMsg = {
+    seq: 50,
+    sender_type: "user",
+    reply_to_seq: 49,
+    mentions: ["claude"],
+    metadata: { kind: "approval_decision", decision: "approved", action: "deploy" },
+  };
+  const runner = makeClaudeRunner({
+    bin: "node",
+    args: ["-e", "process.exit(0)", "--"],
+    cwd: process.cwd(),
+    timeoutMs: 5000,
+    template: "{{WORKDIR}} {{PAYLOAD}}",
+    proxyBase: "http://127.0.0.1:3101/room",
+    childEnv: process.env,
+    fetchTrigger: async () => {
+      fetchCount += 1;
+      return currentMsg;
+    },
+    runDirectDeploy: async () => {
+      directCount += 1;
+      return { code: 0, timedOut: false, via: "direct-deploy" };
+    },
+    resolveModel: makeModelResolver({
+      defaultModel: "sonnet",
+      reviewModel: "claude-opus-5-5",
+      fetchTrigger: async () => {
+        throw new Error("should reuse prefetched trigger");
+      },
+    }),
+  });
+
+  const deployRes = await runner({ roomId: ROOM, seq: 50, from: "건희" });
+  assert.equal(deployRes.via, "direct-deploy");
+  assert.equal(directCount, 1);
+  assert.equal(fetchCount, 1);
+
+  currentMsg = {
+    seq: 51,
+    sender_type: "user",
+    mentions: ["claude"],
+    content: "@claude 일반 질문",
+    metadata: {},
+  };
+  const normalRes = await runner({ roomId: ROOM, seq: 51, from: "건희" });
+  assert.equal(normalRes.code, 0);
+  assert.equal(directCount, 1);
+  assert.equal(fetchCount, 2);
 });
