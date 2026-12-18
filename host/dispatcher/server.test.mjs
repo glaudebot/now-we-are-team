@@ -13,6 +13,7 @@ import {
   DEFAULT_CLAUDE_REVIEW_MODEL,
   normalizeModelOption,
   buildClaudeArgs,
+  baseClaudeArgs,
   isAgyCodeReviewTrigger,
   makeTriggerFetcher,
   makeModelResolver,
@@ -307,6 +308,13 @@ test("normalizeModelOption · buildClaudeArgs: 기본값·default 생략·인자
 
   assert.deepEqual(buildClaudeArgs(["-p"], "sonnet"), ["-p", "--model", "sonnet"]);
   assert.deepEqual(buildClaudeArgs(["-p"], ""), ["-p"]);
+});
+
+test("baseClaudeArgs: 커넥터·MCP 빼고 플러그인 설정 파일을 붙인다", () => {
+  assert.deepEqual(baseClaudeArgs(undefined, "s.json"), [
+    "-p", "--permission-mode", "bypassPermissions", "--strict-mcp-config", "--settings", "s.json",
+  ]);
+  assert.equal(baseClaudeArgs("acceptEdits", "s.json")[2], "acceptEdits");
 });
 
 test("isAgyCodeReviewTrigger: Agy 코드리뷰만 true, 일반/QA/리뷰결과/회의는 false", () => {

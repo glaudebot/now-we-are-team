@@ -86,6 +86,15 @@ export function normalizeModelOption(raw, fallback = "") {
   return v;
 }
 
+/**
+ * 방 Claude 기본 인자. 묻지 않고 돌고, claude.ai 커넥터(Vercel·Supabase·Docs)와 MCP 서버는 모두 빼고
+ * (--strict-mcp-config, --mcp-config 없음), Supabase 플러그인은 claude-settings.json 으로 끈다 (#3837 1번, #3862).
+ * 세션마다 시스템 프롬프트의 도구·스킬 목록이 줄어든다. 마이그레이션은 건희 SQL Editor 실행으로 대신한다 (CLAUDE_AGENT.md 2번).
+ */
+export function baseClaudeArgs(permissionMode, settingsPath) {
+  return ["-p", "--permission-mode", permissionMode || "bypassPermissions", "--strict-mcp-config", "--settings", settingsPath];
+}
+
 /** 기본 CLI 인자에 --model 을 안전하게 붙인다 */
 export function buildClaudeArgs(baseArgs, model) {
   return model ? [...baseArgs, "--model", model] : [...baseArgs];
@@ -444,7 +453,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     runJob: makeClaudeRunner({
       bin: env.CLAUDE_BIN || "claude",
       // 클라우드 예약 세션처럼 묻지 않고 돈다. main 반영은 건희 반영 버튼 승인 때만 (prompt.md·CLAUDE_AGENT.md 5번)
-      args: ["-p", "--permission-mode", env.CLAUDE_PERMISSION_MODE || "bypassPermissions"],
+      args: baseClaudeArgs(env.CLAUDE_PERMISSION_MODE, join(HERE, "claude-settings.json")),
       cwd: workdir,
       timeoutMs: Number(env.CLAUDE_TIMEOUT_MIN || 30) * 60_000,
       template: readFileSync(join(HERE, "prompt.md"), "utf8"),
