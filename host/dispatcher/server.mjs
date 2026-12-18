@@ -21,6 +21,7 @@ import {
   makePowerShellReloader,
   makeReloadFailNotifier,
 } from "./auto-reload.mjs";
+import { makeHostShaReaders, makeSelfUpdater } from "./self-update.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HOST_DIR = resolve(HERE, "..");
@@ -491,10 +492,31 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     });
   }
 
+  // 후처리 (#3874): 이 저장소(nwat)가 main 에 반영되면 idle 일 때 스스로 git pull → 재시작. 0 이면 끈다. 실패는 로그만
+  const selfUpdateSec =
+    env.HOST_SELF_UPDATE_INTERVAL_SEC !== undefined && env.HOST_SELF_UPDATE_INTERVAL_SEC !== ""
+      ? Number(env.HOST_SELF_UPDATE_INTERVAL_SEC)
+      : 90;
+  let selfUpdater = null;
+  const hostRepoDir = resolve(HOST_DIR, "..");
+  if (selfUpdateSec > 0 && process.platform === "win32") {
+    selfUpdater = createAutoReloader({
+      intervalMs: selfUpdateSec * 1000,
+      ...makeHostShaReaders({ repoDir: hostRepoDir, branch: "main" }),
+      ...makeSelfUpdater({ repoDir: hostRepoDir, serverPath: join(HERE, "server.mjs"), log }),
+      acquireSwapGate,
+      log,
+    });
+  }
+
   server.listen(port, "127.0.0.1", () => {
     log(
       `디스패처 시작 127.0.0.1:${port} → 방 ${roomApiBase}, 작업 폴더 ${workdir}, Agy 깨움 ${agyWakeUrl}, 모델 기본=${defaultModel || "CLI 기본"} / Agy리뷰=${reviewModel || "CLI 기본"}`,
     );
+    if (selfUpdater) {
+      selfUpdater.start();
+      log(`디스패처 자동 후처리 감시: ${hostRepoDir} (main, ${selfUpdateSec}초 간격)`);
+    }
     if (autoReloader) {
       autoReloader.start();
       log(`방 서버 자동 리로드 감시: ${roomDir} (${roomBranch}, ${reloadIntervalSec}초 간격)`);
