@@ -274,3 +274,48 @@ test("makePowerShellReloader: 시간 초과 시 Prepare 는 /T 포함, Swap 은 
   assert.deepEqual(taskkills[0].args, ["/pid", "4100", "/T", "/F"]);
   assert.deepEqual(taskkills[1].args, ["/pid", "4200", "/F"]);
 });
+
+test("createAutoReloader.triggerNow: idle 즉시 실행, busy 중 호출 시 1회 재실행, stop 후 무시", async () => {
+  let remote = SHA_A;
+  let local = SHA_A;
+  let checkCount = 0;
+  let releasePrep;
+  const prepGate = new Promise((r) => (releasePrep = r));
+  const reloader = createAutoReloader({
+    intervalMs: 0,
+    initialDelayMs: 60_000,
+    getLocalSha: async () => {
+      checkCount++;
+      return local;
+    },
+    getRemoteSha: async () => remote,
+    prepare: async () => {
+      await prepGate;
+      return { ok: true };
+    },
+    swap: async () => {
+      local = remote;
+      return { ok: true };
+    },
+  });
+
+  // idle 상태에서 triggerNow 는 즉시 checkOnce 를 시작한다
+  remote = SHA_B;
+  const r1 = reloader.triggerNow();
+  assert.deepEqual(r1, { triggered: true, queued: false });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(checkCount, 1);
+
+  // busy 중 추가 triggerNow 는 종료 후 재실행으로 예약된다
+  remote = SHA_C;
+  const r2 = reloader.triggerNow();
+  assert.deepEqual(r2, { triggered: true, queued: true });
+
+  releasePrep();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(checkCount, 2);
+  assert.equal(local, SHA_C);
+
+  reloader.stop();
+  assert.deepEqual(reloader.triggerNow(), { triggered: false, reason: "stopped" });
+});
