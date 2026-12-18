@@ -41,11 +41,12 @@ test("makeSelfUpdater: prepare 실패는 오류, swap 은 스크립트를 띄운
     gitFn: async () => ({ ok: true, out: "" }),
     spawnFn: (bin, args, opts) => ((spawned = { bin, args, opts }), { unref() {} }),
     exitFn: (c) => (exited = c),
+    sleepFn: async () => {},
   });
   assert.deepEqual(await u.prepare(), { ok: true });
   assert.deepEqual(await u.swap(), { ok: true });
   assert.equal(spawned.bin, "powershell.exe");
   assert.equal(spawned.opts.detached, true);
-  await new Promise((r) => setTimeout(r, 700));
+  // 반환 시점에 이미 종료가 호출돼 있어야 게이트가 종료 전에 풀리지 않는다
   assert.equal(exited, 0);
 });

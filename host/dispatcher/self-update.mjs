@@ -51,6 +51,7 @@ export function makeSelfUpdater({
   gitFn = git,
   spawnFn = spawn,
   exitFn = (code) => process.exit(code),
+  sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
   log = () => {},
 }) {
   return {
@@ -71,7 +72,9 @@ export function makeSelfUpdater({
         return { ok: false, error: e instanceof Error ? e.message : String(e) };
       }
       log("디스패처 후처리: git pull 완료, 재시작해요");
-      setTimeout(() => exitFn(0), 500);
+      // 종료 전에 반환하면 게이트가 풀려 새 세션이 끊긴다 → 대기 후 종료까지 이 안에서 처리
+      await sleepFn(500);
+      exitFn(0);
       return { ok: true };
     },
   };
