@@ -301,19 +301,15 @@ function Invoke-SwapPhase {
     throw "stop.ps1 실패 (현재 서버·폴더 유지): $($stopRes.Output)"
   }
 
+  $movedRoomToPrev = $false
   $swapped = $false
   try {
     if (Test-Path $PrevDir) {
       Remove-Item $PrevDir -Recurse -Force
     }
     Move-DirWithRetry -Source $RoomDir -Destination $PrevDir
-    try {
-      Move-DirWithRetry -Source $NextDir -Destination $RoomDir
-    } catch {
-      Move-DirWithRetry -Source $PrevDir -Destination $RoomDir
-      [void](Invoke-Native -FilePath "powershell.exe" -Arguments @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $startScript, "-RoomDir", $RoomDir, "-Port", "$Port"))
-      throw
-    }
+    $movedRoomToPrev = $true
+    Move-DirWithRetry -Source $NextDir -Destination $RoomDir
     $swapped = $true
 
     Write-ReloadLog "새 방 서버 시작 중 ($($targetSha.Substring(0,7)))..."
@@ -340,6 +336,25 @@ function Invoke-SwapPhase {
         }
       } catch {
         Write-ReloadLog "자동 롤백 중 폴더 복구 실패: $($_.Exception.Message)"
+      }
+    } else {
+      Write-ReloadLog "폴더 교체 전 실패로 기존 방 서버를 복구·재시작해요: $errMsg"
+      if ($movedRoomToPrev -and -not (Test-Path $RoomDir) -and (Test-Path $PrevDir)) {
+        try {
+          Move-DirWithRetry -Source $PrevDir -Destination $RoomDir
+        } catch {
+          Write-ReloadLog "기존 방 폴더($PrevDir -> $RoomDir) 복구 실패: $($_.Exception.Message)"
+        }
+      }
+      if (Test-Path $RoomDir) {
+        $recoverStart = Invoke-Native -FilePath "powershell.exe" -Arguments @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $startScript, "-RoomDir", $RoomDir, "-Port", "$Port")
+        if ($recoverStart.Code -eq 0) {
+          Write-ReloadLog "기존 방 서버 재시작 완료."
+        } else {
+          Write-ReloadLog "기존 방 서버 재시작 실패: $($recoverStart.Output)"
+        }
+      } else {
+        Write-ReloadLog "기존 방 폴더($RoomDir)가 없어 재시작하지 못했어요."
       }
     }
     throw $errMsg

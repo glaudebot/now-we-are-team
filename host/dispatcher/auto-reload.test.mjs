@@ -1,8 +1,16 @@
 // node --test host/dispatcher
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { createServer } from "node:http";
-import { createAutoReloader, makeReloadFailNotifier, parseLsRemoteSha } from "./auto-reload.mjs";
+import {
+  DEFAULT_SWAP_TIMEOUT_MS,
+  buildTimeoutKillArgs,
+  createAutoReloader,
+  makePowerShellReloader,
+  makeReloadFailNotifier,
+  parseLsRemoteSha,
+} from "./auto-reload.mjs";
 
 const SHA_A = "a".repeat(40);
 const SHA_B = "b".repeat(40);
@@ -203,4 +211,66 @@ test("makeReloadFailNotifier: roomApiBase 우선 전송, 실패 시 vercelApiBas
   } finally {
     vercel.close();
   }
+});
+
+test("DEFAULT_SWAP_TIMEOUT_MS 는 300초이고 buildTimeoutKillArgs 는 killTree 에 따라 /T 를 결정한다", () => {
+  assert.equal(DEFAULT_SWAP_TIMEOUT_MS, 300_000);
+  assert.deepEqual(buildTimeoutKillArgs(1234, { killTree: true }), ["/pid", "1234", "/T", "/F"]);
+  assert.deepEqual(buildTimeoutKillArgs(1234, { killTree: false }), ["/pid", "1234", "/F"]);
+});
+
+test("makePowerShellReloader: 시간 초과 시 Prepare 는 /T 포함, Swap 은 /T 없이 종료하고 exit 만으로 반환한다", async () => {
+  const spawns = [];
+  const makeMockChild = (pid) => {
+    const child = new EventEmitter();
+    child.pid = pid;
+    const mkStream = () => {
+      const s = new EventEmitter();
+      s.destroyed = false;
+      s.destroy = () => {
+        s.destroyed = true;
+      };
+      return s;
+    };
+    child.stdout = mkStream();
+    child.stderr = mkStream();
+    return child;
+  };
+  const spawnFn = (cmd, args) => {
+    if (cmd === "powershell.exe") {
+      const child = makeMockChild(spawns.length === 0 ? 4100 : 4200);
+      spawns.push({ cmd, args, child });
+      return child;
+    }
+    spawns.push({ cmd, args });
+    if (cmd === "taskkill") {
+      const targetPid = Number(args[1]);
+      const target = spawns.find((s) => s.child?.pid === targetPid)?.child;
+      // /T 없이 종료할 때 자식 핸들이 남아 close 가 안 와도 exit 만으로 풀려야 한다
+      queueMicrotask(() => target?.emit("exit", 1, null));
+    }
+    return makeMockChild(9999);
+  };
+
+  const reloader = makePowerShellReloader({
+    scriptPath: "C:\\dev\\host\\reload.ps1",
+    roomDir: "C:\\dev\\nwat-room",
+    prepareTimeoutMs: 20,
+    swapTimeoutMs: 20,
+    spawnFn,
+    platform: "win32",
+  });
+
+  const prepRes = await reloader.prepare();
+  assert.equal(prepRes.ok, false);
+  assert.match(prepRes.error, /Prepare 시간 초과/);
+
+  const swapRes = await reloader.swap();
+  assert.equal(swapRes.ok, false);
+  assert.match(swapRes.error, /Swap 시간 초과/);
+
+  const taskkills = spawns.filter((s) => s.cmd === "taskkill");
+  assert.equal(taskkills.length, 2);
+  assert.deepEqual(taskkills[0].args, ["/pid", "4100", "/T", "/F"]);
+  assert.deepEqual(taskkills[1].args, ["/pid", "4200", "/F"]);
 });

@@ -51,7 +51,25 @@ function summarizeTail(tail) {
   return chosen.slice(0, 300);
 }
 
-function runPsPhase({ scriptPath, phase, roomDir, branch, port, timeoutMs }) {
+export const DEFAULT_PREPARE_TIMEOUT_MS = 600_000;
+export const DEFAULT_SWAP_TIMEOUT_MS = 300_000;
+
+/** 시간 초과 시 Windows taskkill 인자 생성. Swap 은 start.ps1 이 띄운 방 서버를 살리기 위해 /T 를 뺀다 */
+export function buildTimeoutKillArgs(pid, { killTree = true } = {}) {
+  return killTree ? ["/pid", String(pid), "/T", "/F"] : ["/pid", String(pid), "/F"];
+}
+
+function runPsPhase({
+  scriptPath,
+  phase,
+  roomDir,
+  branch,
+  port,
+  timeoutMs,
+  killTree = true,
+  spawnFn = spawn,
+  platform = process.platform,
+}) {
   return new Promise((resolve) => {
     const args = [
       "-NoProfile",
@@ -68,7 +86,7 @@ function runPsPhase({ scriptPath, phase, roomDir, branch, port, timeoutMs }) {
       "-Port",
       String(port),
     ];
-    const child = spawn("powershell.exe", args, { windowsHide: true });
+    const child = spawnFn("powershell.exe", args, { windowsHide: true });
     let timedOut = false;
     let settled = false;
     let tail = "";
@@ -77,8 +95,8 @@ function runPsPhase({ scriptPath, phase, roomDir, branch, port, timeoutMs }) {
     };
     const timer = setTimeout(() => {
       timedOut = true;
-      if (process.platform === "win32" && child.pid) {
-        spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true });
+      if (platform === "win32" && child.pid) {
+        spawnFn("taskkill", buildTimeoutKillArgs(child.pid, { killTree }), { windowsHide: true });
       } else {
         child.kill("SIGKILL");
       }
@@ -88,12 +106,21 @@ function runPsPhase({ scriptPath, phase, roomDir, branch, port, timeoutMs }) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (timedOut) {
+        child.stdout?.destroy?.();
+        child.stderr?.destroy?.();
+      }
       resolve(res);
     };
 
     child.stdout?.on("data", keep);
     child.stderr?.on("data", keep);
     child.on("error", (e) => finish({ ok: false, error: e.message }));
+    child.on("exit", () => {
+      if (timedOut) {
+        finish({ ok: false, error: `${phase} 시간 초과 (${Math.round(timeoutMs / 1000)}초)` });
+      }
+    });
     child.on("close", (code) => {
       if (code === 0 && !timedOut) return finish({ ok: true });
       if (timedOut) {
@@ -111,12 +138,36 @@ export function makePowerShellReloader({
   roomDir,
   branch = "main",
   port = 3100,
-  prepareTimeoutMs = 600_000,
-  swapTimeoutMs = 120_000,
+  prepareTimeoutMs = DEFAULT_PREPARE_TIMEOUT_MS,
+  swapTimeoutMs = DEFAULT_SWAP_TIMEOUT_MS,
+  spawnFn = spawn,
+  platform = process.platform,
 }) {
   return {
-    prepare: () => runPsPhase({ scriptPath, phase: "Prepare", roomDir, branch, port, timeoutMs: prepareTimeoutMs }),
-    swap: () => runPsPhase({ scriptPath, phase: "Swap", roomDir, branch, port, timeoutMs: swapTimeoutMs }),
+    prepare: () =>
+      runPsPhase({
+        scriptPath,
+        phase: "Prepare",
+        roomDir,
+        branch,
+        port,
+        timeoutMs: prepareTimeoutMs,
+        killTree: true,
+        spawnFn,
+        platform,
+      }),
+    swap: () =>
+      runPsPhase({
+        scriptPath,
+        phase: "Swap",
+        roomDir,
+        branch,
+        port,
+        timeoutMs: swapTimeoutMs,
+        killTree: false,
+        spawnFn,
+        platform,
+      }),
   };
 }
 
