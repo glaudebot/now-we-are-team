@@ -11,7 +11,7 @@
 //
 // 127.0.0.1 에만 연다 (Funnel·LAN 에 안 엶). 같은 PC 의 방 서버만 부른다.
 import { createServer } from "node:http";
-import { execFile, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -26,6 +26,7 @@ import {
   makeReloadFailNotifier,
 } from "./auto-reload.mjs";
 import { makeHostShaReaders, makeSelfUpdater } from "./self-update.mjs";
+import { createRemote } from "./remote.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HOST_DIR = resolve(HERE, "..");
@@ -303,6 +304,18 @@ export function makeModelResolver({ defaultModel, reviewModel, fetchTrigger, log
   };
 }
 
+/** 프로세스 트리째 끈다 (Windows 는 shell:true 라 child.kill() 만으로는 손자 프로세스가 남는다) */
+export function killProcessTree(pid) {
+  if (process.platform === "win32") spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true });
+  else {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // 이미 끝남
+    }
+  }
+}
+
 /**
  * 디스패처 본체. 테스트에서 runJob 을 바꿔 끼운다.
  * opts: { secret, agentKey, roomApiBase, port, log, runJob(job) → Promise<{code, timedOut}>, onFail(job, result) }
@@ -312,6 +325,7 @@ export function createDispatcher(opts) {
   const seen = new Set(); // 같은 trigger_seq 는 한 번만 (최근 500개)
   let running = null;
   let swapHoldCount = 0;
+  let paused = false; // 원격 일시정지: 새 작업을 꺼내지 않는다 (swapHoldCount 와 별개, 큐에는 계속 쌓임)
   let allowRoomSwapSeq = null;
   const idleWaiters = [];
   const log = opts.log ?? (() => {});
@@ -330,11 +344,12 @@ export function createDispatcher(opts) {
   }
 
   async function pump() {
-    if (running || swapHoldCount > 0 || queue.length === 0) return;
+    if (running || paused || swapHoldCount > 0 || queue.length === 0) return;
     running = queue.shift();
     allowRoomSwapSeq = null;
     const job = running;
     const started = Date.now();
+    job.startedAt = new Date(started).toISOString();
     log(`시작 #${job.seq} (방 ${job.roomId.slice(0, 8)})`);
     let result;
     try {
@@ -344,7 +359,7 @@ export function createDispatcher(opts) {
     }
     const sec = Math.round((Date.now() - started) / 1000);
     log(`끝 #${job.seq} 종료 코드 ${result.code}${result.timedOut ? " (시간 초과)" : ""} ${sec}초`);
-    if (result.code !== 0) {
+    if (result.code !== 0 && !job.cancelled) {
       try {
         await opts.onFail?.(job, result);
       } catch (e) {
@@ -378,6 +393,30 @@ export function createDispatcher(opts) {
       swapHoldCount = Math.max(0, swapHoldCount - 1);
       if (swapHoldCount === 0) pump();
     };
+  }
+
+  /** 실행 중인 작업을 프로세스 트리째 끈다. 반영(direct-deploy)은 merge/push 가 꼬일 수 있어 막는다 */
+  function cancelJob() {
+    if (!running) return { ok: false, message: "실행 중인 작업이 없어요" };
+    if (running.via === "direct-deploy") {
+      return { ok: false, message: `반영 #${running.seq} 실행 중이라 중단하지 않았어요 (git 이 꼬일 수 있어요)` };
+    }
+    if (!running.pid) return { ok: false, message: "아직 프로세스가 시작되지 않았어요. 잠시 뒤 다시 시도해 주세요" };
+    running.cancelled = true;
+    (opts.killTree ?? killProcessTree)(running.pid);
+    log(`원격 중단 #${running.seq} (pid ${running.pid})`);
+    return { ok: true, message: `#${running.seq} 작업을 중단했어요` };
+  }
+
+  function clearQueue() {
+    const n = queue.length;
+    for (const j of queue.splice(0)) seen.delete(`${j.roomId}:${j.seq}`);
+    return n;
+  }
+
+  function setPaused(v) {
+    paused = Boolean(v);
+    if (!paused) pump();
   }
 
   function allowRoomSwap(seq) {
@@ -421,7 +460,7 @@ export function createDispatcher(opts) {
     try {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       if (url.pathname === "/health" && req.method === "GET") {
-        return send(res, 200, { ok: true, running: running?.seq ?? null, queued: queue.length, reloading: swapHoldCount > 0 });
+        return send(res, 200, { ok: true, running: running?.seq ?? null, queued: queue.length, reloading: swapHoldCount > 0, paused });
       }
       if (url.pathname === "/reload-room" && req.method === "POST") {
         let body = {};
@@ -468,6 +507,10 @@ export function createDispatcher(opts) {
         return;
       }
       if (url.pathname.startsWith("/room/")) {
+        // 원격 콘솔 경로는 디스패처 본체만 쓴다: 자식 claude 세션이 프록시 키로 부르지 못하게 막는다
+        if (/^\/room\/+api\/dispatcher(?:\/|$|\?)/i.test(url.pathname + url.search)) {
+          return send(res, 403, { error: "디스패처 콘솔 경로는 프록시로 열지 않아요." });
+        }
         return await proxy(req, res, url.pathname.slice("/room".length) + url.search);
       }
       // Claude 반영 뒤 Vercel 운영 확인(/api/version·스모크)용. 읽기만 연다
@@ -487,7 +530,10 @@ export function createDispatcher(opts) {
     server,
     acquireSwapGate,
     allowRoomSwap,
-    state: () => ({ running, queue: [...queue], reloading: swapHoldCount > 0 }),
+    cancelJob,
+    clearQueue,
+    setPaused,
+    state: () => ({ running, queue: [...queue], reloading: swapHoldCount > 0, paused }),
   };
 }
 
@@ -512,6 +558,7 @@ export function makeClaudeRunner({
       prefetchedTrigger = await fetchTrigger(job);
       if (isClaudeDeployApprovalTrigger(prefetchedTrigger)) {
         log?.(`직접 반영 #${job.seq} (LLM 생략, 0토큰)`);
+        job.via = "direct-deploy";
         const direct = await runDirectDeploy(job, prefetchedTrigger);
         if (!direct?.fallbackToClaude) return direct;
       }
@@ -525,6 +572,8 @@ export function makeClaudeRunner({
     return await new Promise((resolveRun) => {
       const win = process.platform === "win32";
       const child = spawn(bin, runArgs, { cwd, env: childEnv, shell: win, windowsHide: true });
+      job.via = "claude";
+      job.pid = child.pid ?? null;
       let timedOut = false;
       const timer = setTimeout(() => {
         timedOut = true;
@@ -659,7 +708,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     },
   });
   let autoReloader = null;
-  const { server, acquireSwapGate } = createDispatcher({
+  const { server, acquireSwapGate, cancelJob, clearQueue, setPaused, state: dispatcherState } = createDispatcher({
     secret: env.DISPATCHER_SECRET,
     agentKey: env.AGENT_KEY_CLAUDE,
     roomApiBase,
@@ -724,13 +773,61 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       : 90;
   let selfUpdater = null;
   const hostRepoDir = resolve(HOST_DIR, "..");
+  // 후처리·원격 재시작이 같은 prepare(git pull)·swap(WMI 독립 대기자로 재기동 뒤 종료)을 쓴다
+  const hostUpdater = makeSelfUpdater({ repoDir: hostRepoDir, serverPath: join(HERE, "server.mjs"), log });
   if (selfUpdateSec > 0 && process.platform === "win32") {
     selfUpdater = createAutoReloader({
       intervalMs: selfUpdateSec * 1000,
       ...makeHostShaReaders({ repoDir: hostRepoDir, branch: "main" }),
-      ...makeSelfUpdater({ repoDir: hostRepoDir, serverPath: join(HERE, "server.mjs"), log }),
+      ...hostUpdater,
       acquireSwapGate: () => acquireSwapGate({ allowDuringDeploy: false }),
       log,
+    });
+  }
+
+  // 원격 콘솔 (웹 /worker 의 디스패처 카드): 방 서버(같은 PC)로 20초마다 하트비트를 보내 상태를 올리고 명령을 받는다.
+  // DISPATCHER_REMOTE_INTERVAL_SEC=0 이면 끈다
+  const remoteSec =
+    env.DISPATCHER_REMOTE_INTERVAL_SEC !== undefined && env.DISPATCHER_REMOTE_INTERVAL_SEC !== ""
+      ? Number(env.DISPATCHER_REMOTE_INTERVAL_SEC)
+      : 20;
+  let remote = null;
+  if (remoteSec > 0) {
+    const gitOut = (args) => {
+      try {
+        return execFileSync("git", ["-C", hostRepoDir, ...args], { timeout: 5_000, windowsHide: true }).toString().trim();
+      } catch {
+        return null;
+      }
+    };
+    const reported = { commit: gitOut(["rev-parse", "HEAD"]), branch: gitOut(["rev-parse", "--abbrev-ref", "HEAD"]), host: process.env.COMPUTERNAME ?? null };
+    remote = createRemote({
+      roomApiBase,
+      agentKey: env.AGENT_KEY_CLAUDE,
+      intervalMs: remoteSec * 1000,
+      logFile,
+      log,
+      getStatus: () => {
+        const st = dispatcherState();
+        const job = st.running;
+        return {
+          state: st.reloading ? "reloading" : st.paused ? "paused" : job ? "running" : "idle",
+          current_job: job
+            ? { seq: job.seq, room_id: job.roomId, started_at: job.startedAt ?? new Date().toISOString(), pid: job.pid ?? null, via: job.via ?? null }
+            : null,
+          queue_length: st.queue.length,
+          reported: { ...reported, roomReloading: st.reloading },
+        };
+      },
+      controls: {
+        pause: () => setPaused(true),
+        resume: () => setPaused(false),
+        cancelJob,
+        clearQueue,
+        reloadRoom: () => (autoReloader ? autoReloader.triggerNow() : { triggered: false, reason: "disabled" }),
+        acquireSwapGate: () => acquireSwapGate({ allowDuringDeploy: false }),
+        selfUpdater: hostUpdater,
+      },
     });
   }
 
@@ -738,6 +835,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     log(
       `디스패처 시작 127.0.0.1:${port} → 방 ${roomApiBase}, 작업 폴더 ${workdir}, Agy 깨움 ${agyWakeUrl}, 모델 기본=${defaultModel || "CLI 기본"} / Agy리뷰=${reviewModel || "CLI 기본"}`,
     );
+    if (remote) {
+      remote.start();
+      log(`디스패처 원격 콘솔 보고 시작 (${remoteSec}초 간격)`);
+    }
     if (selfUpdater) {
       selfUpdater.start();
       log(`디스패처 자동 후처리 감시: ${hostRepoDir} (main, ${selfUpdateSec}초 간격)`);
