@@ -817,3 +817,123 @@ test("중첩 acquireSwapGate: 모든 게이트가 release된 뒤에야 대기 �
     server.close();
   }
 });
+
+test("원격 제어: 일시정지는 큐에만 쌓고, 재개하면 돈다 · 큐 비우기", async () => {
+  const ran = [];
+  const { server, setPaused, clearQueue, state } = createDispatcher({
+    secret: SECRET,
+    agentKey: KEY,
+    roomApiBase: "http://127.0.0.1:1",
+    runJob: async (job) => {
+      ran.push(job.seq);
+      return { code: 0 };
+    },
+  });
+  const base = await listen(server);
+  const fire = (seq) =>
+    fetch(`${base}/fire`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${SECRET}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ room_id: ROOM, trigger_seq: seq }),
+    });
+  try {
+    setPaused(true);
+    await fire(1);
+    await fire(2);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(ran, []);
+    assert.equal(state().queue.length, 2);
+    assert.equal(state().paused, true);
+    assert.equal(clearQueue(), 2);
+    // 비운 뒤 같은 seq 를 다시 받을 수 있다
+    await fire(1);
+    setPaused(false);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(ran, [1]);
+  } finally {
+    server.close();
+  }
+});
+
+test("원격 제어: 중단은 트리째 끄고 실패 답장을 건너뛴다 · 반영 중에는 막는다", async () => {
+  const failed = [];
+  const killed = [];
+  let finish;
+  const hold = new Promise((r) => (finish = r));
+  const { server, cancelJob, state } = createDispatcher({
+    secret: SECRET,
+    agentKey: KEY,
+    roomApiBase: "http://127.0.0.1:1",
+    killTree: (pid) => {
+      killed.push(pid);
+      finish();
+    },
+    runJob: async (job) => {
+      job.via = job.seq === 9 ? "direct-deploy" : "claude";
+      job.pid = 4242;
+      await hold;
+      return { code: 1 };
+    },
+    onFail: async (job) => failed.push(job.seq),
+  });
+  const base = await listen(server);
+  const fire = (seq) =>
+    fetch(`${base}/fire`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${SECRET}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ room_id: ROOM, trigger_seq: seq }),
+    });
+  try {
+    assert.equal(cancelJob().ok, false); // 실행 중 아님
+    await fire(5);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(cancelJob().ok, true);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(killed, [4242]);
+    assert.deepEqual(failed, []); // cancelled → onFail 건너뜀
+    assert.equal(state().running, null);
+  } finally {
+    server.close();
+  }
+
+  const d2 = createDispatcher({
+    secret: SECRET,
+    agentKey: KEY,
+    roomApiBase: "http://127.0.0.1:1",
+    killTree: (pid) => killed.push(pid),
+    runJob: async (job) => {
+      job.via = "direct-deploy";
+      await new Promise((r) => setTimeout(r, 100));
+      return { code: 0 };
+    },
+  });
+  const base2 = await listen(d2.server);
+  try {
+    await fetch(`${base2}/fire`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${SECRET}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ room_id: ROOM, trigger_seq: 9 }),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const r = d2.cancelJob();
+    assert.equal(r.ok, false);
+    assert.match(r.message, /반영/);
+    assert.deepEqual(killed, [4242]); // 추가로 끄지 않음
+  } finally {
+    await new Promise((r) => setTimeout(r, 120));
+    d2.server.close();
+  }
+});
+
+test("/room 프록시: 디스패처 콘솔 경로는 막는다", async () => {
+  const { server } = createDispatcher({ secret: SECRET, agentKey: KEY, roomApiBase: "http://127.0.0.1:1", runJob: async () => ({ code: 0 }) });
+  const base = await listen(server);
+  try {
+    for (const p of ["/room/api/dispatcher/heartbeat", "/room/api/dispatcher", "/room//api/dispatcher/x", "/room/api/DISPATCHER/heartbeat"]) {
+      const r = await fetch(`${base}${p}`, { method: "POST", body: "{}" });
+      assert.equal(r.status, 403, p);
+    }
+  } finally {
+    server.close();
+  }
+});
