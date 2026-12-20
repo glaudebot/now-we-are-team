@@ -657,7 +657,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   mkdirSync(logDir, { recursive: true });
   const logFile = join(logDir, "dispatcher.log");
   const log = (m) => {
-    const line = `${new Date().toISOString()} ${m}`;
+    const line = `${new Date(Date.now() + 9 * 3600_000).toISOString().replace("Z", "+09:00")} ${m}`;
     console.log(line);
     appendFileSync(logFile, line + "\n");
   };
