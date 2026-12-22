@@ -303,7 +303,7 @@ test("acquireSwapGate: 실행 중인 작업이 끝나길 기다리고 다음 큐
 
 test("normalizeModelOption · buildClaudeArgs: 기본값·default 생략·인자 검증", () => {
   assert.equal(normalizeModelOption(undefined, DEFAULT_CLAUDE_MODEL), "sonnet");
-  assert.equal(normalizeModelOption("   ", DEFAULT_CLAUDE_REVIEW_MODEL), "claude-opus-5-5");
+  assert.equal(normalizeModelOption("   ", DEFAULT_CLAUDE_REVIEW_MODEL), "claude-opus-5-6");
   assert.equal(normalizeModelOption("default", "sonnet"), "");
   assert.equal(normalizeModelOption("NONE", "sonnet"), "");
   assert.equal(normalizeModelOption("off", "sonnet"), "");
@@ -476,7 +476,7 @@ test("makeModelResolver: Agy 코드리뷰만 reviewModel, 일반·조회실패�
   });
 
   assert.deepEqual(await resolver({ roomId: ROOM, seq: 10, from: "Agy" }), {
-    model: "claude-opus-5-5",
+    model: "claude-opus-5-6",
     reason: "agy_review",
   });
   nextMsg = { seq: 11, sender_type: "user", content: "@claude 기능 구현해줘" };
@@ -513,9 +513,9 @@ test("makeClaudeRunner + resolveModel: 실제 --model 인자 전달 확인", asy
     timeoutMs: 5000,
     template: "{{PAYLOAD}}",
     proxyBase: "x",
-    childEnv: { ...process.env, EXPECT_MODEL: "claude-opus-5-5" },
+    childEnv: { ...process.env, EXPECT_MODEL: "claude-opus-5-6" },
     resolveModel: async (job) => ({
-      model: job.seq === 1 ? "claude-opus-5-5" : "sonnet",
+      model: job.seq === 1 ? "claude-opus-5-6" : "sonnet",
       reason: job.seq === 1 ? "agy_review" : "default",
     }),
   });
@@ -661,7 +661,7 @@ test("makeClaudeRunner: deploy 승인은 claude 미기동·직접 실행, 일반
     },
     resolveModel: makeModelResolver({
       defaultModel: "sonnet",
-      reviewModel: "claude-opus-5-5",
+      reviewModel: "claude-opus-5-6",
       fetchTrigger: async () => {
         throw new Error("should reuse prefetched trigger");
       },

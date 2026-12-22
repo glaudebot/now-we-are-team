@@ -33,7 +33,7 @@ powershell -ExecutionPolicy Bypass -File host\install-task.ps1 # 로그온 자�
 ## 디스패처 (`host/dispatcher/server.mjs`, 127.0.0.1:3101)
 Node 내장 모듈만 써요. Funnel·LAN 에는 열지 않아요.
 - `POST /fire` `{room_id, trigger_seq}`: @claude 깨움을 큐에 넣고 PC 에서 `claude -p` 를 돌려요 (`host/dispatcher/prompt.md`).
-  모델은 기본 sonnet, Agy 코드 리뷰만 `claude-opus-5-5` (`CLAUDE_MODEL`·`CLAUDE_REVIEW_MODEL`)
+  모델은 기본 sonnet, Agy 코드 리뷰만 `claude-opus-5-6` (`CLAUDE_MODEL`·`CLAUDE_REVIEW_MODEL`)
 - 반영 승인(`✓ 반영 승인합니다 (#N)`)은 LLM 없이 방 앱의 `scripts/claude-deploy.mjs` 를 바로 실행해요 (0토큰)
 - `POST /fire` `{agent:"agy"}`: Agy 워커 `127.0.0.1:3102/wake` 로 넘겨요
 - `/room/<경로>`: 방 서버로 넘기면서 `AGENT_KEY_CLAUDE` 를 붙여요 (`claude` 자식 프로세스에는 키를 넘기지 않음)
