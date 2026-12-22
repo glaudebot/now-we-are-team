@@ -30,6 +30,16 @@ powershell -ExecutionPolicy Bypass -File host\install-task.ps1 # 로그온 자�
 - 공개 주소: `https://<pc이름>.<tailnet>.ts.net` (`tailscale funnel status` 로 확인)
 - `host\.env.local` 을 고친 뒤에는 `start.ps1` 만 다시 돌려도 새 값이 방 앱에 들어가요
 
+## 메모 AI (`host/memo-ai/server.mjs`, 127.0.0.1:3103)
+폰 앱 `glaudebot/not-a-memo` 의 메모 정리·질문을 PC 에 로그인된 Claude(`claude -p`, 도구 없음)로 처리해요. Node 내장 모듈만 써요.
+- 주소: `https://nwat.tail40ea22.ts.net:8444` (Tailscale Serve). tailnet 에 연결된 기기만 들어오고, 8444 는 Funnel 이 쓸 수 없는 포트예요
+- 이 PC 의 Tailscale 주인 계정만 받아요 (Serve 가 붙이는 `Tailscale-User-Login` 확인). 브라우저에서 온 요청은 막아요
+- `POST /organize` 시간당 60번, `POST /ask` 시간당 20번, 동시에 2개까지. 앱이 연결을 끊으면 Claude 도 멈춰요
+- 메모·질문·답은 DB·파일·로그·Claude 대화 기록에 남기지 않아요. `host\logs\memo-ai.log` 에는 경로·결과·걸린 시간만 있어요
+- `start.ps1` 이 켜고 포트도 열어요. 코드가 바뀌면 `start.ps1` 을 다시 실행해요 (디스패처 자기 갱신은 이 서버를 다시 켜지 않아요)
+- 끄기: `tailscale serve --https=8444 off`. 다시 켜지 않으려면 `start.ps1 -SkipMemoAi`
+- 테스트: `node --test host/memo-ai/*.test.mjs`
+
 ## 디스패처 (`host/dispatcher/server.mjs`, 127.0.0.1:3101)
 Node 내장 모듈만 써요. Funnel·LAN 에는 열지 않아요.
 - `POST /fire` `{room_id, trigger_seq}`: @claude 깨움을 큐에 넣고 PC 에서 `claude -p` 를 돌려요 (`host/dispatcher/prompt.md`).

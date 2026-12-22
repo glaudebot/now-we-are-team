@@ -1,9 +1,10 @@
-﻿# M1-1/M1-2: 방 서버(next start)를 띄우고 Tailscale Funnel 로 공개하며, 설정돼 있으면 디스패처(server.mjs)도 함께 띄운다. 로그온 작업이 이 스크립트를 부른다.
+﻿# M1-1/M1-2: 방 서버(next start)를 띄우고 Tailscale Funnel 로 공개하며, 설정돼 있으면 디스패처(server.mjs)와 메모 AI 서버(memo-ai)도 함께 띄운다. 로그온 작업이 이 스크립트를 부른다.
 param(
   [string]$RoomDir = "C:\dev\nwat-room",
   [int]$Port = 3100,
   [int]$DispatcherPort = 0,
-  [switch]$SkipDispatcher
+  [switch]$SkipDispatcher,
+  [switch]$SkipMemoAi
 )
 $ErrorActionPreference = "Stop"
 $LogDir = Join-Path $PSScriptRoot "logs"
@@ -155,6 +156,49 @@ if (-not $SkipDispatcher) {
         throw "디스패처가 20초 안에 뜨지 않았어요. 로그: $DispatcherLog"
       }
       Write-Host "디스패처 시작: http://127.0.0.1:$dispPort (로그 $DispatcherLog)"
+    }
+  }
+}
+
+# not-a-memo 메모 AI (127.0.0.1:3103 → Tailscale Serve :8444). 상태가 없는 서버라 늘 껐다 켜서 새 코드를 쓴다. 실패해도 방 서버는 그대로 둔다
+if (-not $SkipMemoAi) {
+  $MemoAiPort = 3103
+  $MemoAiScript = Join-Path $PSScriptRoot "memo-ai\server.mjs"
+  $MemoAiErrLog = Join-Path $LogDir "memo-ai-startup-err.log"
+  $nodeExe = Resolve-NodeExe
+  $listener = Get-NetTCPConnection -LocalPort $MemoAiPort -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+  $blocked = $false
+  if ($listener) {
+    $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$($listener.OwningProcess)" -ErrorAction SilentlyContinue
+    if ($proc -and $proc.CommandLine -match "memo-ai[\\/]server\.mjs") {
+      Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+      Start-Sleep -Seconds 1
+    } else {
+      $blocked = $true
+    }
+  }
+  if ($blocked) {
+    Write-Warning "포트 $MemoAiPort 을 다른 프로그램이 쓰고 있어 메모 AI 서버를 띄우지 않아요."
+  } elseif (-not $nodeExe) {
+    Write-Warning "node 실행 파일을 찾지 못해 메모 AI 서버를 띄우지 않아요."
+  } else {
+    Start-Process -FilePath $nodeExe -ArgumentList "`"$MemoAiScript`"" -WorkingDirectory (Split-Path -Parent $PSScriptRoot) `
+      -WindowStyle Hidden -RedirectStandardError $MemoAiErrLog
+    $memoUp = $false
+    for ($i = 0; $i -lt 10; $i++) {
+      Start-Sleep -Seconds 1
+      if (Get-NetTCPConnection -LocalPort $MemoAiPort -State Listen -ErrorAction SilentlyContinue) { $memoUp = $true; break }
+    }
+    if (-not $memoUp) {
+      Write-Warning "메모 AI 서버가 뜨지 않았어요. 로그: $MemoAiErrLog"
+    } else {
+      # serve 는 tailnet 안에서만 열린다. 8444 는 Funnel 이 쓸 수 없는 포트라 실수로 공개되지 않는다 (Funnel 은 443·8443·10000 만)
+      & $ts serve --bg --https=8444 "http://127.0.0.1:$MemoAiPort" | Out-Null
+      if ($LASTEXITCODE -ne 0) {
+        Write-Warning "tailscale serve 실패. 관리자 PowerShell 에서 start.ps1 을 한 번 실행해 주세요."
+      } else {
+        Write-Host "메모 AI 서버 시작: 127.0.0.1:$MemoAiPort → Tailscale :8444 (tailnet 안에서만)"
+      }
     }
   }
 }

@@ -1,0 +1,98 @@
+// not-a-memo 메모 AI 서버. 폰 → Tailscale Serve(:8444, tailnet 안에서만) → 127.0.0.1:3103 → claude -p
+// 의존성 없음 (Node 내장만). 실행: node host/memo-ai/server.mjs  (start.ps1 이 띄운다)
+//
+//   POST /organize {title, body}                     → {title, summary, tags}
+//   POST /ask      {question, memos:[{title, body}]} → {answer, sources:[메모 번호, 1부터]}
+//   GET  /health   → {ok}
+//
+// 메모·질문·답은 메모리에서만 다루고 DB·파일·로그에 쓰지 않는다. 로그에는 경로·결과·걸린 시간만 남긴다.
+import { createServer } from "node:http";
+import { appendFileSync, mkdirSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { ASK, ORGANIZE, runClaude, toAnswer, toOrganized } from "./claude.mjs";
+import { HttpError, parseInput, readJson, tailscaleOwner } from "./request.mjs";
+
+export const PORT = 3103;
+const MAX_RUNNING = 2;
+export const PER_HOUR = { "/organize": 60, "/ask": 20 };
+
+export function createMemoAi({ getOwner = tailscaleOwner, run = runClaude, log = () => {}, now = Date.now } = {}) {
+  let owner = null;
+  let running = 0;
+  const recent = { "/organize": [], "/ask": [] };
+
+  /** Tailscale Serve 가 붙이는 계정 헤더를 본다 (밖에서 넣은 값은 Serve 가 지운다). 주인을 모르면 막는다. */
+  async function checkUser(req) {
+    // 폰 브라우저에서 열린 웹페이지가 대신 부르지 못하게 한다. 앱은 Origin 을 보내지 않는다.
+    if (req.headers.origin || !/^application\/json\b/i.test(req.headers["content-type"] ?? "")) {
+      throw new HttpError(403, "forbidden");
+    }
+    const login = req.headers["tailscale-user-login"];
+    if (!login) throw new HttpError(403, "forbidden");
+    owner ??= await getOwner();
+    if (!owner) throw new HttpError(503, "owner_unknown");
+    if (login.toLowerCase() !== owner.toLowerCase()) throw new HttpError(403, "forbidden");
+  }
+
+  function takeSlot(path) {
+    const t = now();
+    recent[path] = recent[path].filter((at) => t - at < 3_600_000);
+    if (running >= MAX_RUNNING) throw new HttpError(429, "busy");
+    if (recent[path].length >= PER_HOUR[path]) throw new HttpError(429, "limit");
+    recent[path].push(t);
+    running += 1;
+  }
+
+  async function handle(req, res, path) {
+    if (req.method === "GET" && path === "/health") return { ok: true };
+    if (req.method !== "POST" || !Object.hasOwn(PER_HOUR, path)) throw new HttpError(404, "not_found");
+    await checkUser(req);
+    const input = parseInput(path, await readJson(req));
+    if (!input) throw new HttpError(400, "bad_request");
+    takeSlot(path);
+    // 앱에서 AI 를 끄거나 잠기면 연결이 끊긴다. 그때 실행 중인 Claude 도 멈춘다.
+    const gone = new AbortController();
+    res.on("close", () => gone.abort());
+    try {
+      const value = await run(path === "/ask" ? ASK : ORGANIZE, input, gone.signal);
+      const result = path === "/ask" ? toAnswer(value, input.memos.length) : toOrganized(value);
+      if (!result) throw new Error("claude gave no usable value");
+      return result;
+    } finally {
+      running -= 1;
+    }
+  }
+
+  return createServer(async (req, res) => {
+    const started = now();
+    const path = (req.url ?? "").split("?")[0];
+    let status = 200;
+    let body;
+    let why = "";
+    try {
+      body = await handle(req, res, path);
+    } catch (e) {
+      status = e instanceof HttpError ? e.status : 502;
+      why = ` ${e.message}`;
+      body = { error: e instanceof HttpError ? e.message : "ai_failed" };
+    }
+    if (path !== "/health") {
+      const known = Object.hasOwn(PER_HOUR, path) ? path : "(모르는 경로)";
+      log(`${known} ${status}${why} ${now() - started}ms`);
+    }
+    if (res.destroyed) return;
+    res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+    res.end(JSON.stringify(body));
+    // 다 읽지 않은 큰 본문은 계속 받지 않는다.
+    if (status === 413) req.destroy();
+  });
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const logDir = resolve(dirname(fileURLToPath(import.meta.url)), "..", "logs");
+  mkdirSync(logDir, { recursive: true });
+  const kst = () => new Date(Date.now() + 9 * 3_600_000).toISOString().slice(0, 19).replace("T", " ");
+  const log = (message) => appendFileSync(join(logDir, "memo-ai.log"), `[${kst()}] ${message}\n`);
+  createMemoAi({ log }).listen(PORT, "127.0.0.1", () => log(`메모 AI 서버 시작 127.0.0.1:${PORT}`));
+}

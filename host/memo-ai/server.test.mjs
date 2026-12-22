@@ -1,0 +1,100 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createMemoAi, PER_HOUR } from "./server.mjs";
+
+const OWNER = "me@example.com";
+const HEADERS = { "Content-Type": "application/json", "Tailscale-User-Login": OWNER };
+const MEMO = { title: "", body: "비밀이야기 치과 3시" };
+
+async function withServer(options, fn) {
+  const logs = [];
+  const server = createMemoAi({ getOwner: async () => OWNER, log: (l) => logs.push(l), ...options });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (path, body, headers = HEADERS, signal) =>
+    fetch(base + path, { method: "POST", headers, body: JSON.stringify(body), signal });
+  try {
+    await fn(post, logs, base);
+  } finally {
+    server.closeAllConnections();
+    await new Promise((r) => server.close(r));
+  }
+}
+
+const ok = async () => ({ title: "치과", summary: "치과 예약", tags: ["#병원", "병원"] });
+
+test("주인 계정만, 앱에서 온 요청만 받는다", async () => {
+  let runs = 0;
+  await withServer({ run: async () => (runs++, ok()) }, async (post, logs, base) => {
+    const { "Tailscale-User-Login": _, ...anonymous } = HEADERS;
+    assert.equal((await post("/organize", MEMO, anonymous)).status, 403);
+    assert.equal((await post("/organize", MEMO, { ...HEADERS, "Tailscale-User-Login": "you@example.com" })).status, 403);
+    assert.equal((await post("/organize", MEMO, { ...HEADERS, Origin: "https://evil.example" })).status, 403);
+    assert.equal((await post("/organize", MEMO, { ...HEADERS, "Content-Type": "text/plain" })).status, 403);
+    assert.equal((await post("/__proto__", MEMO)).status, 404);
+    assert.equal((await fetch(`${base}/health`)).status, 200);
+    assert.equal(runs, 0);
+    const res = await post("/organize", MEMO);
+    assert.deepEqual(await res.json(), { title: "치과", summary: "치과 예약", tags: ["병원"] });
+  });
+});
+
+test("주인을 모르면 막고, 다음 요청에서 다시 확인한다", async () => {
+  let owner = null;
+  await withServer({ run: ok, getOwner: async () => owner }, async (post) => {
+    assert.equal((await post("/organize", MEMO)).status, 503);
+    owner = OWNER;
+    assert.equal((await post("/organize", MEMO)).status, 200);
+  });
+});
+
+test("로그와 오류에 메모 내용이 없다", async () => {
+  const run = async (_t, input) => {
+    if (input.question) throw new Error("claude exit 1");
+    return ok();
+  };
+  await withServer({ run }, async (post, logs) => {
+    await post("/organize", MEMO);
+    const res = await post("/ask", { question: "비밀이야기 뭐였지", memos: [MEMO] });
+    assert.equal(res.status, 502);
+    assert.deepEqual(await res.json(), { error: "ai_failed" });
+    await post("/비밀이야기", MEMO);
+    assert.equal(logs.length, 3);
+    assert.ok(!/비밀이야기|%EB|치과|example/.test(logs.join("\n")));
+  });
+});
+
+test("시간당 횟수를 넘으면 429, 한 시간 뒤 풀린다", async () => {
+  let t = 0;
+  await withServer({ run: ok, now: () => t }, async (post) => {
+    for (let i = 0; i < PER_HOUR["/organize"]; i++) assert.equal((await post("/organize", MEMO)).status, 200);
+    assert.equal((await post("/organize", MEMO)).status, 429);
+    t = 3_600_000;
+    assert.equal((await post("/organize", MEMO)).status, 200);
+  });
+});
+
+test("연결이 끊기면 실행을 멈추고 자리를 돌려준다", async () => {
+  let started;
+  const running = new Promise((r) => (started = r));
+  let aborted;
+  const stopped = new Promise((r) => (aborted = r));
+  let first = true;
+  const run = (_t, _i, signal) => {
+    if (!first) return ok();
+    first = false;
+    started();
+    return new Promise((_, reject) =>
+      signal.addEventListener("abort", () => (aborted(), reject(new Error("aborted")))),
+    );
+  };
+  await withServer({ run }, async (post) => {
+    const cancel = new AbortController();
+    const pending = post("/organize", MEMO, HEADERS, cancel.signal).catch(() => "cancelled");
+    await running;
+    cancel.abort();
+    assert.equal(await pending, "cancelled");
+    await stopped;
+    assert.equal((await post("/organize", MEMO)).status, 200);
+  });
+});
