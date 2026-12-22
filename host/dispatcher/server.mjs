@@ -76,7 +76,7 @@ export function buildPrompt(template, job, proxyBase, workdir = "") {
 }
 
 export const DEFAULT_CLAUDE_MODEL = "sonnet";
-export const DEFAULT_CLAUDE_REVIEW_MODEL = "claude-opus-5-5";
+export const DEFAULT_CLAUDE_REVIEW_MODEL = "claude-opus-5-6";
 const MODEL_NAME_RE = /^[A-Za-z0-9._:@[\]-]+$/;
 
 /**
