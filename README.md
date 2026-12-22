@@ -3,23 +3,46 @@
 건희 PC를 We Are Not A Team 방 서버로 쓰는 호스트 저장소예요.
 방 앱 코드(`glaudebot/we-are-not-a-team`)는 그대로 쓰고, 이 저장소에는 PC에서 띄우고 지키는 것만 둬요.
 
+**지금 상태 (12-22)** — 방 서버·디스패처·Agy 워커가 모두 PC에서 돌고, 공개 주소는 `https://nwat.tail40ea22.ts.net` 예요.
+Vercel은 2026-12-21부터 쓰지 않아요 (일시 중지, `VERCEL_API_BASE` 를 넣을 때만 `/vercel` 읽기 프록시가 켜짐).
+
 | 단계 | 내용 | 문서 |
 |---|---|---|
 | M1-1 | PC 방 서버 (`next start`) + Tailscale Funnel 공개 주소 + 로그온 자동 시작 | [M1-1](docs/milestones/M1-1.md) |
 | M1-2 | 디스패처: @claude 깨움을 PC의 `claude -p` 로 | [M1-2](docs/milestones/M1-2.md) |
-| M1-3 | @agy 워커 이전 | [M1-3](docs/milestones/M1-3.md) |
+| M1-3 | @agy 워커 이전 (폴링 대신 디스패처 깨움) | [M1-3](docs/milestones/M1-3.md) |
 | M1-4 | 주소 교체·Vercel 정리 | [M1-4](docs/milestones/M1-4.md) |
 
-## 1단계 실행 (Windows, PowerShell)
+런타임·포트 등은 [`docs/STACK.md`](docs/STACK.md).
+
+## 처음 설치 (Windows, PowerShell)
 ```powershell
 git clone https://github.com/glaudebot/now-we-are-team C:\dev\nwat
 cd C:\dev\nwat
-copy .env.example host\.env.local   # 값은 Vercel 환경 변수에서 직접 붙여 넣기 (채팅·저장소에 쓰지 않기)
+copy .env.example host\.env.local   # 값은 직접 붙여 넣기 (채팅·저장소에 쓰지 않기)
 powershell -ExecutionPolicy Bypass -File host\setup.ps1        # 방 앱 clone·조건부 npm ci·build
-powershell -ExecutionPolicy Bypass -File host\start.ps1        # next start :3100 + funnel
-powershell -ExecutionPolicy Bypass -File host\reload.ps1       # 옆 폴더 빌드 뒤 최소 중단 교체 (디스패처가 자동 실행)
+powershell -ExecutionPolicy Bypass -File host\start.ps1        # next start :3100 + funnel + 디스패처
 powershell -ExecutionPolicy Bypass -File host\install-task.ps1 # 로그온 자동 시작 등록 (일반 권한, 기존 Highest 교체 시 관리자 1회)
 ```
+- `host\stop.ps1`: 방 서버 끄기. `host\reload.ps1`: 옆 폴더(`nwat-room-next`)에서 빌드한 뒤 최소 중단으로 교체 (보통 디스패처가 자동 실행)
 - 방 앱 위치 기본값: `C:\dev\nwat-room` (`-RoomDir` 로 바꿀 수 있어요)
-- 로그: `host\logs\room.log`
+- 로그: `host\logs\room.log`, `host\logs\dispatcher.log`
 - 공개 주소: `https://<pc이름>.<tailnet>.ts.net` (`tailscale funnel status` 로 확인)
+- `host\.env.local` 을 고친 뒤에는 `start.ps1` 만 다시 돌려도 새 값이 방 앱에 들어가요
+
+## 디스패처 (`host/dispatcher/server.mjs`, 127.0.0.1:3101)
+Node 내장 모듈만 써요. Funnel·LAN 에는 열지 않아요.
+- `POST /fire` `{room_id, trigger_seq}`: @claude 깨움을 큐에 넣고 PC 에서 `claude -p` 를 돌려요 (`host/dispatcher/prompt.md`).
+  모델은 기본 sonnet, Agy 코드 리뷰만 `claude-opus-5-5` (`CLAUDE_MODEL`·`CLAUDE_REVIEW_MODEL`)
+- 반영 승인(`✓ 반영 승인합니다 (#N)`)은 LLM 없이 방 앱의 `scripts/claude-deploy.mjs` 를 바로 실행해요 (0토큰)
+- `POST /fire` `{agent:"agy"}`: Agy 워커 `127.0.0.1:3102/wake` 로 넘겨요
+- `/room/<경로>`: 방 서버로 넘기면서 `AGENT_KEY_CLAUDE` 를 붙여요 (`claude` 자식 프로세스에는 키를 넘기지 않음)
+- `POST /reload-room`: 방 서버 리로드를 바로 깨워요 (반영 직후, 그 작업 중 교체 허용으로 교착 방지)
+- `GET /health`: `{ok, running, queued}`
+
+### 자동으로 하는 일
+- **방 서버 자동 리로드** (`auto-reload.mjs`): 90초마다 방 앱 `origin/main` 과 비교해 다르면 옆 폴더 빌드 → 디스패처가 쉴 때 교체. 실패할 때만 방에 알려요 (`ROOM_RELOAD_INTERVAL_SEC`)
+- **자기 갱신** (`self-update.mjs`): 이 저장소 main 이 바뀌면 쉴 때 `git pull` → 디스패처 재시작 (`HOST_SELF_UPDATE_INTERVAL_SEC`, 기본 90, 0이면 끔)
+- **원격 콘솔** (`remote.mjs`): 방 서버 `/api/dispatcher/heartbeat` 로 상태·로그를 올리고, 웹 `/worker` 의 디스패처 카드에서 건 명령(`cancel_job`·`clear_queue`·`pause`·`resume`·`reload_room`·`restart`·`update_restart`)을 받아 실행해요
+
+PC 에서 상태를 보고 켜고 끄는 트레이 앱은 방 앱 저장소의 `tools/pc-tray` 에 있어요.
