@@ -10,6 +10,8 @@ $ErrorActionPreference = "Stop"
 $LogDir = Join-Path $PSScriptRoot "logs"
 New-Item -ItemType Directory -Force $LogDir | Out-Null
 $Log = Join-Path $LogDir "room.log"
+# 직접 켜면 stop.ps1 이 멈춰 둔 자동 복구(watchdog.ps1)를 다시 켠다
+Remove-Item (Join-Path $LogDir "watchdog.off") -Force -ErrorAction SilentlyContinue
 
 # 이미 떠 있으면 그대로 둔다 (중복 실행 방지)
 $busy = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
@@ -34,8 +36,9 @@ if ($busy) {
   if ($LASTEXITCODE -ne 0 -or -not $sha) { throw "$RoomDir 에서 git 커밋을 못 읽었어요. setup.ps1 을 먼저 실행해 주세요." }
   $env:VERCEL_GIT_COMMIT_SHA = "$sha".Trim()
   $env:PORT = "$Port"
+  # 같은 Wi-Fi 에 열리지 않게 127.0.0.1 에만 연다. 공개 주소는 Funnel 이 127.0.0.1 로 넘긴다
   Start-Process -FilePath "cmd.exe" -WorkingDirectory $RoomDir -WindowStyle Hidden `
-    -ArgumentList "/c", "npx next start -p $Port >> `"$Log`" 2>&1"
+    -ArgumentList "/c", "npx next start -H 127.0.0.1 -p $Port >> `"$Log`" 2>&1"
   # 떴는지 확인한다: 60초 안에 포트가 안 열리면 로그 끝을 보여 주고 멈춘다
   $up = $false
   for ($i = 0; $i -lt 30; $i++) {

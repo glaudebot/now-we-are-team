@@ -23,8 +23,11 @@ copy .env.example host\.env.local   # 값은 직접 붙여 넣기 (채팅·저�
 powershell -ExecutionPolicy Bypass -File host\setup.ps1        # 방 앱 clone·조건부 npm ci·build
 powershell -ExecutionPolicy Bypass -File host\start.ps1        # next start :3100 + funnel + 디스패처
 powershell -ExecutionPolicy Bypass -File host\install-task.ps1 # 로그온 자동 시작 등록 (일반 권한, 기존 Highest 교체 시 관리자 1회)
+powershell -ExecutionPolicy Bypass -File host\install-watchdog.ps1 # 5분마다 자동 복구 등록 (일반 권한)
 ```
 - `host\stop.ps1`: 방 서버 끄기. `host\reload.ps1`: 옆 폴더(`nwat-room-next`)에서 빌드한 뒤 최소 중단으로 교체 (보통 디스패처가 자동 실행)
+- **자동 복구** (`host\watchdog.ps1`, 작업 `nwat-watchdog`): 5분마다 방 서버·디스패처 포트를 보고 꺼진 것만 켜요. 리로드 중이거나 `stop.ps1` 로 끈 동안에는 쉬고, `start.ps1` 을 실행하면 다시 지켜요. 디스패처만 따로 끄면 5분 안에 다시 켜져요. 켠 기록은 `host\logs\watchdog.log`
+- 방 서버는 `127.0.0.1` 에만 열려요 (같은 Wi-Fi 에서 3100 으로 못 들어옴). 밖에서는 공개 주소로만 써요
 - 방 앱 위치 기본값: `C:\dev\nwat-room` (`-RoomDir` 로 바꿀 수 있어요)
 - 로그: `host\logs\room.log`, `host\logs\dispatcher.log`
 - 공개 주소: `https://<pc이름>.<tailnet>.ts.net` (`tailscale funnel status` 로 확인)
@@ -49,6 +52,7 @@ Node 내장 모듈만 써요. Funnel·LAN 에는 열지 않아요.
 - `/room/<경로>`: 방 서버로 넘기면서 `AGENT_KEY_CLAUDE` 를 붙여요 (`claude` 자식 프로세스에는 키를 넘기지 않음)
 - `POST /reload-room`: 방 서버 리로드를 바로 깨워요 (반영 직후, 그 작업 중 교체 허용으로 교착 방지)
 - `GET /health`: `{ok, running, queued}`
+- 대기열은 `host\logs\dispatcher-queue.json` 에 저장해요 (방·번호·부른 사람만). 재시작하면 대기 중이던 호출은 이어서 하고, 실행 중 끊긴 작업은 다시 돌리지 않고 방에 알려요
 
 ### 자동으로 하는 일
 - **방 서버 자동 리로드** (`auto-reload.mjs`): 90초마다 방 앱 `origin/main` 과 비교해 다르면 옆 폴더 빌드 → 디스패처가 쉴 때 교체. 실패할 때만 방에 알려요 (`ROOM_RELOAD_INTERVAL_SEC`)
