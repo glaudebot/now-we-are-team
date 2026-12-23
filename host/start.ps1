@@ -142,9 +142,12 @@ if (-not $SkipDispatcher) {
     } else {
       $RepoRoot = Split-Path -Parent $PSScriptRoot
       $DispatcherLog = Join-Path $LogDir "dispatcher.log"
+      $DispatcherOutLog = Join-Path $LogDir "dispatcher-startup-out.log"
       $DispatcherErrLog = Join-Path $LogDir "dispatcher-startup-err.log"
-      Start-Process -FilePath $nodeExe -ArgumentList "`"$DispatcherScript`"" -WorkingDirectory $RepoRoot `
-        -WindowStyle Hidden -RedirectStandardError $DispatcherErrLog
+      # PS 5.1 에서 Start-Process -RedirectStandard* 는 UseShellExecute=false 로 동작해 부모 파이프 핸들을 상속하므로
+      # reload.ps1(& ... 2>&1)·auto-reload.mjs(spawn close)가 자식 종료까지 멈춘다. cmd.exe /c 리다이렉션(UseShellExecute=true)으로 우회한다.
+      $dispCmd = "`"$nodeExe`" `"$DispatcherScript`" > `"$DispatcherOutLog`" 2> `"$DispatcherErrLog`""
+      Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "`"$dispCmd`"" -WorkingDirectory $RepoRoot -WindowStyle Hidden
       $dispUp = $false
       for ($i = 0; $i -lt 20; $i++) {
         Start-Sleep -Seconds 1
@@ -164,6 +167,7 @@ if (-not $SkipDispatcher) {
 if (-not $SkipMemoAi) {
   $MemoAiPort = 3103
   $MemoAiScript = Join-Path $PSScriptRoot "memo-ai\server.mjs"
+  $MemoAiOutLog = Join-Path $LogDir "memo-ai-startup-out.log"
   $MemoAiErrLog = Join-Path $LogDir "memo-ai-startup-err.log"
   $nodeExe = Resolve-NodeExe
   $listener = Get-NetTCPConnection -LocalPort $MemoAiPort -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -182,8 +186,10 @@ if (-not $SkipMemoAi) {
   } elseif (-not $nodeExe) {
     Write-Warning "node 실행 파일을 찾지 못해 메모 AI 서버를 띄우지 않아요."
   } else {
-    Start-Process -FilePath $nodeExe -ArgumentList "`"$MemoAiScript`"" -WorkingDirectory (Split-Path -Parent $PSScriptRoot) `
-      -WindowStyle Hidden -RedirectStandardError $MemoAiErrLog
+    # PS 5.1 에서 Start-Process -RedirectStandard* 는 UseShellExecute=false 로 동작해 부모 파이프 핸들을 상속하므로
+    # reload.ps1(& ... 2>&1)·auto-reload.mjs(spawn close)가 자식 종료까지 멈춘다. cmd.exe /c 리다이렉션(UseShellExecute=true)으로 우회한다.
+    $memoCmd = "`"$nodeExe`" `"$MemoAiScript`" > `"$MemoAiOutLog`" 2> `"$MemoAiErrLog`""
+    Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "`"$memoCmd`"" -WorkingDirectory (Split-Path -Parent $PSScriptRoot) -WindowStyle Hidden
     $memoUp = $false
     for ($i = 0; $i -lt 10; $i++) {
       Start-Sleep -Seconds 1
