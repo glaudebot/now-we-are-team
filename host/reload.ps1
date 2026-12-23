@@ -121,30 +121,19 @@ function Move-DirWithRetry {
   throw "폴더 이동 실패 ($Source -> $Destination): $($lastErr.Exception.Message)"
 }
 
+. (Join-Path $PSScriptRoot "reload-lock.ps1")
+
 function Acquire-ReloadLock {
-  for ($attempt = 1; $attempt -le 2; $attempt++) {
-    try {
-      $fs = [System.IO.File]::Open($LockPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
-      $bytes = $Utf8NoBom.GetBytes("$PID")
-      $fs.Write($bytes, 0, $bytes.Length)
-      $fs.Close()
-      return $true
-    } catch [System.IO.IOException] {
-      $existingPid = 0
-      if (Test-Path $LockPath) {
-        $rawPid = (Get-Content $LockPath -Raw -ErrorAction SilentlyContinue)
-        if ($rawPid) { [void][int]::TryParse($rawPid.Trim(), [ref]$existingPid) }
-      }
-      $alive = ($existingPid -gt 0) -and ($null -ne (Get-Process -Id $existingPid -ErrorAction SilentlyContinue))
-      if ($alive) {
-        Write-ReloadLog "이미 다른 리로드가 실행 중이에요 (PID $existingPid)."
-        return $false
-      }
-      Remove-Item $LockPath -Force -ErrorAction SilentlyContinue
+  # 자동 복구(watchdog.ps1)가 서버를 켜는 동안에도 같은 락을 잡는다. 바로 실패하면 이 커밋의 자동 반영이 멈추니 잠깐 기다린다
+  $deadline = (Get-Date).AddSeconds(100)
+  while (-not (Enter-ReloadLock -Path $LockPath)) {
+    if ((Get-Date) -ge $deadline) {
+      Write-ReloadLog "다른 리로드나 자동 복구가 실행 중이라 락을 잡지 못했어요 ($LockPath)."
+      return $false
     }
+    Start-Sleep -Seconds 2
   }
-  Write-ReloadLog "리로드 락을 잡지 못했어요 ($LockPath)."
-  return $false
+  return $true
 }
 
 function Invoke-PreparePhase {
@@ -296,7 +285,7 @@ function Invoke-SwapPhase {
   $startScript = Join-Path $PSScriptRoot "start.ps1"
 
   Write-ReloadLog "방 서버 중지 중 (포트 $Port)..."
-  $stopRes = Invoke-Native -FilePath "powershell.exe" -Arguments @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $stopScript, "-Port", "$Port")
+  $stopRes = Invoke-Native -FilePath "powershell.exe" -Arguments @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $stopScript, "-Port", "$Port", "-KeepWatchdog")
   if ($stopRes.Code -ne 0) {
     throw "stop.ps1 실패 (현재 서버·폴더 유지): $($stopRes.Output)"
   }
@@ -324,7 +313,7 @@ function Invoke-SwapPhase {
     $errMsg = $_.Exception.Message
     if ($swapped) {
       Write-ReloadLog "교체 확인 실패로 이전 버전($PrevDir)으로 자동 롤백해요: $errMsg"
-      [void](Invoke-Native -FilePath "powershell.exe" -Arguments @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $stopScript, "-Port", "$Port"))
+      [void](Invoke-Native -FilePath "powershell.exe" -Arguments @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $stopScript, "-Port", "$Port", "-KeepWatchdog"))
       try {
         if (Test-Path $RoomDir) { Move-DirWithRetry -Source $RoomDir -Destination $NextDir }
         if (Test-Path $PrevDir) { Move-DirWithRetry -Source $PrevDir -Destination $RoomDir }

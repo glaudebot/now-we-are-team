@@ -27,6 +27,7 @@ import {
 } from "./auto-reload.mjs";
 import { makeHostShaReaders, makeSelfUpdater } from "./self-update.mjs";
 import { createRemote } from "./remote.mjs";
+import { makeQueueStore } from "./queue-store.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HOST_DIR = resolve(HERE, "..");
@@ -318,7 +319,8 @@ export function killProcessTree(pid) {
 
 /**
  * 디스패처 본체. 테스트에서 runJob 을 바꿔 끼운다.
- * opts: { secret, agentKey, roomApiBase, port, log, runJob(job) → Promise<{code, timedOut}>, onFail(job, result) }
+ * opts: { secret, agentKey, roomApiBase, port, log, runJob(job) → Promise<{code, timedOut}>, onFail(job, result),
+ *         queueStore: { load, save } (queue-store.mjs), onInterrupted(job) }
  */
 export function createDispatcher(opts) {
   const queue = [];
@@ -329,6 +331,39 @@ export function createDispatcher(opts) {
   let allowRoomSwapSeq = null;
   const idleWaiters = [];
   const log = opts.log ?? (() => {});
+
+  /** 재시작 뒤 이어서 할 수 있게 대기열을 저장한다 */
+  function persist() {
+    const plain = (j) => ({ room_id: j.roomId, trigger_seq: j.seq, from: j.from });
+    opts.queueStore?.save({ running: running ? plain(running) : null, queue: queue.map(plain), paused });
+  }
+
+  /** 저장된 대기열을 되살린다. 포트를 잡은 뒤 한 번만 부른다 (중복 실행된 디스패처가 같은 일을 하지 않게) */
+  function restoreQueue() {
+    const saved = opts.queueStore?.load();
+    if (!saved) return;
+    paused = saved.paused === true;
+    const restored = [];
+    for (const raw of Array.isArray(saved.queue) ? saved.queue : []) {
+      const { job } = parseFire(raw);
+      const key = job && `${job.roomId}:${job.seq}`;
+      if (!job || seen.has(key)) continue;
+      seen.add(key);
+      restored.push(job);
+    }
+    queue.unshift(...restored);
+    if (restored.length) log(`대기열 ${restored.length}건을 이어서 해요: ${restored.map((j) => `#${j.seq}`).join(", ")}`);
+    // 실행 중이던 작업은 어디까지 했는지 몰라 다시 돌리지 않고 알리기만 한다
+    const { job: interrupted } = saved.running ? parseFire(saved.running) : {};
+    persist();
+    if (interrupted) {
+      log(`실행 중 끊긴 작업 #${interrupted.seq} (다시 돌리지 않음)`);
+      Promise.resolve(opts.onInterrupted?.(interrupted)).catch((e) =>
+        log(`끊긴 작업 알림 실패 #${interrupted.seq}: ${e instanceof Error ? e.message : e}`),
+      );
+    }
+    pump();
+  }
 
   function flushIdleWaiters(onlyDeployAllowed) {
     if (!onlyDeployAllowed) {
@@ -346,6 +381,7 @@ export function createDispatcher(opts) {
   async function pump() {
     if (running || paused || swapHoldCount > 0 || queue.length === 0) return;
     running = queue.shift();
+    persist();
     allowRoomSwapSeq = null;
     const job = running;
     const started = Date.now();
@@ -367,6 +403,7 @@ export function createDispatcher(opts) {
       }
     }
     running = null;
+    persist();
     allowRoomSwapSeq = null;
     if (swapHoldCount > 0) {
       flushIdleWaiters(false);
@@ -411,11 +448,13 @@ export function createDispatcher(opts) {
   function clearQueue() {
     const n = queue.length;
     for (const j of queue.splice(0)) seen.delete(`${j.roomId}:${j.seq}`);
+    persist();
     return n;
   }
 
   function setPaused(v) {
     paused = Boolean(v);
+    persist();
     if (!paused) pump();
   }
 
@@ -501,6 +540,7 @@ export function createDispatcher(opts) {
         seen.add(key);
         if (seen.size > 500) seen.delete(seen.values().next().value);
         queue.push(job);
+        persist();
         log(`받음 #${job.seq} (대기 ${queue.length})`);
         send(res, 202, { queued: true, position: queue.length + (running ? 1 : 0) });
         pump();
@@ -533,6 +573,7 @@ export function createDispatcher(opts) {
     cancelJob,
     clearQueue,
     setPaused,
+    restoreQueue,
     state: () => ({ running, queue: [...queue], reloading: swapHoldCount > 0, paused }),
   };
 }
@@ -636,6 +677,22 @@ export function makeFailReporter({ roomApiBase, agentKey }) {
   };
 }
 
+/** 디스패처가 꺼지며 끊긴 작업을 방에 알린다. 남은 claude 가 답할 수도 있어 트리거에 답장으로 달지 않는다 (같은 트리거 답장은 하나만 받음) */
+export function makeInterruptedReporter({ roomApiBase, agentKey, fetchFn = fetch }) {
+  return async (job) => {
+    const res = await fetchFn(`${roomApiBase}/api/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${agentKey}` },
+      body: JSON.stringify({
+        roomId: job.roomId,
+        content: `디스패처가 다시 켜지면서 #${job.seq} 작업이 중간에 끊겼을 수 있어요. 답이 안 올라오면 다시 불러 주세요.`,
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw new Error(`알림 ${res.status}`);
+  };
+}
+
 // ── 직접 실행할 때 ──
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const envPath = join(HOST_DIR, ".env.local");
@@ -708,7 +765,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     },
   });
   let autoReloader = null;
-  const { server, acquireSwapGate, cancelJob, clearQueue, setPaused, state: dispatcherState } = createDispatcher({
+  const { server, acquireSwapGate, cancelJob, clearQueue, setPaused, restoreQueue, state: dispatcherState } = createDispatcher({
     secret: env.DISPATCHER_SECRET,
     agentKey: env.AGENT_KEY_CLAUDE,
     roomApiBase,
@@ -731,6 +788,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       log,
     }),
     onFail: makeFailReporter({ roomApiBase, agentKey: env.AGENT_KEY_CLAUDE }),
+    queueStore: makeQueueStore({ file: join(logDir, "dispatcher-queue.json"), log }),
+    onInterrupted: makeInterruptedReporter({ roomApiBase, agentKey: env.AGENT_KEY_CLAUDE }),
     wakeAgy: makeAgyWaker({ url: agyWakeUrl, secret: env.DISPATCHER_SECRET }),
   });
 
@@ -835,6 +894,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     log(
       `디스패처 시작 127.0.0.1:${port} → 방 ${roomApiBase}, 작업 폴더 ${workdir}, Agy 깨움 ${agyWakeUrl}, 모델 기본=${defaultModel || "CLI 기본"} / Agy리뷰=${reviewModel || "CLI 기본"}`,
     );
+    restoreQueue();
     if (remote) {
       remote.start();
       log(`디스패처 원격 콘솔 보고 시작 (${remoteSec}초 간격)`);
