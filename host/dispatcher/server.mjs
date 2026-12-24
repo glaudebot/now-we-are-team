@@ -28,6 +28,7 @@ import {
 import { makeHostShaReaders, makeSelfUpdater } from "./self-update.mjs";
 import { createRemote } from "./remote.mjs";
 import { makeQueueStore } from "./queue-store.mjs";
+import { describeFailure } from "./fail-reason.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HOST_DIR = resolve(HERE, "..");
@@ -635,7 +636,8 @@ export function makeClaudeRunner({
       child.on("close", (code) => {
         clearTimeout(timer);
         if (logFile) appendFileSync(logFile, `--- #${job.seq} 출력 끝부분\n${tail}\n`);
-        resolveRun({ code: code ?? -1, timedOut });
+        const reason = code !== 0 && !timedOut ? describeFailure(tail) : null;
+        resolveRun({ code: code ?? -1, timedOut, ...(reason ? { reason } : {}) });
       });
       child.stdin.end(buildPrompt(template, job, proxyBase, cwd));
     });
@@ -661,16 +663,20 @@ export function makeAgyWaker({ url, secret, fetchFn = fetch }) {
 }
 
 /** 실패하면 방에 짧은 오류 답장 (Claude 이름으로, 트리거에 답장) */
-export function makeFailReporter({ roomApiBase, agentKey }) {
+export function makeFailReporter({ roomApiBase, agentKey, fetchFn = fetch }) {
   return async (job, result) => {
     const why = result.timedOut ? "시간 초과로 멈췄어요" : `종료 코드 ${result.code}`;
-    const res = await fetch(`${roomApiBase}/api/messages`, {
+    // 원인을 알면 (fail-reason.mjs) 그 문구에 할 일까지 들어 있다
+    const content = result.reason
+      ? `PC 디스패처 실행 실패: ${result.reason}.`
+      : `PC 디스패처 실행 실패: ${why}. 다시 부르거나 PC 의 host\\logs\\dispatcher.log 를 봐 주세요.`;
+    const res = await fetchFn(`${roomApiBase}/api/messages`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${agentKey}` },
       body: JSON.stringify({
         roomId: job.roomId,
         reply_to_seq: job.seq,
-        content: `PC 디스패처 실행 실패: ${why}. 다시 부르거나 PC 의 host\\logs\\dispatcher.log 를 봐 주세요.`,
+        content,
       }),
     });
     if (!res.ok && res.status !== 409) throw new Error(`답장 ${res.status}`);

@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,7 +17,8 @@ const ps = (file, ...args) =>
       r({ code: err ? err.code : 0, out: stdout + stderr }),
     );
   });
-const listen = () => new Promise((r) => { const s = createServer(); s.listen(0, "127.0.0.1", () => r(s)); });
+/** 오류 상태(401)도 살아 있는 것으로 봐야 하므로 401 로 답한다 */
+const listen = () => new Promise((r) => { const s = createServer((_q, res) => { res.statusCode = 401; res.end(); }); s.listen(0, "127.0.0.1", () => r(s)); });
 
 async function setup(t) {
   const dir = mkdtempSync(join(tmpdir(), "nwat-watchdog-"));
@@ -38,7 +39,7 @@ async function setup(t) {
     room,
     roomPort,
     lock: join(dir, "logs", "reload.lock"),
-    run: () => ps(join(dir, "watchdog.ps1"), "-Port", String(roomPort), "-ConfirmSec", "0"),
+    run: () => ps(join(dir, "watchdog.ps1"), "-Port", String(roomPort), "-ConfirmSec", "0", "-ProbeTimeoutSec", "2"),
     calls: () => (existsSync(join(dir, "called.txt")) ? readFileSync(join(dir, "called.txt"), "utf8").trim().split(/\r?\n/) : []),
   };
 }
@@ -76,4 +77,32 @@ test("watchdog: 리로드 중이거나 직접 끈 동안에는 켜지 않는다"
   assert.equal(existsSync(off), true);
   await s.run();
   assert.deepEqual(s.calls(), []);
+});
+
+/** 접속은 받지만 답하지 않는 서버를 따로 띄운다. 파일 경로가 watchdog 이 아는 이름이어야 끈다 */
+async function spawnHung(t, dir, ...path) {
+  const file = join(dir, ...path);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, 'require("net").createServer(() => {}).listen(0, "127.0.0.1", function () { console.log(this.address().port); });');
+  const child = spawn(process.execPath, [file], { windowsHide: true });
+  t.after(() => child.kill());
+  const port = await new Promise((r) => child.stdout.once("data", (d) => r(Number(d))));
+  return { child, port, exited: new Promise((r) => child.once("exit", () => r(true))) };
+}
+
+test("watchdog: 떠 있지만 응답이 없는 방 서버는 끄고 다시 켠다", { skip }, async (t) => {
+  const s = await setup(t);
+  const hung = await spawnHung(t, s.dir, "next", "dist", "server.cjs");
+  await ps(join(s.dir, "watchdog.ps1"), "-Port", String(hung.port), "-ConfirmSec", "0", "-ProbeTimeoutSec", "1");
+  assert.equal(await hung.exited, true);
+  assert.deepEqual(s.calls(), [`${hung.port} True`]);
+  assert.match(readFileSync(join(s.dir, "logs", "watchdog.log"), "utf8"), /방 서버\(\d+\) 응답 없음/);
+});
+
+test("watchdog: 포트를 다른 프로그램이 쓰고 있으면 끄지 않는다", { skip }, async (t) => {
+  const s = await setup(t);
+  const other = await spawnHung(t, s.dir, "other.cjs");
+  await ps(join(s.dir, "watchdog.ps1"), "-Port", String(other.port), "-ConfirmSec", "0", "-ProbeTimeoutSec", "1");
+  assert.equal(other.child.exitCode, null);
+  assert.match(readFileSync(join(s.dir, "logs", "watchdog.log"), "utf8"), /다른 프로그램이 쓰고 있어/);
 });
