@@ -3,7 +3,8 @@
 //
 //   POST /fire          {room_id, trigger_seq, from}  → 202 (큐에 넣음). 인증: Authorization: Bearer <DISPATCHER_SECRET>
 //   POST /fire          {agent:"agy", kind}           → Agy 워커 127.0.0.1 /wake 로 넘김 (M1-3). 202 = 워커가 받음, 502 = 못 받음
-//   GET  /health        → {ok, running, queued}
+//   GET  /health        → {ok, running, queued}. running 은 일반 작업, 없으면 답장 전용 작업의 번호
+//   POST /defer         {trigger_seq}                → 답장 전용 세션이 "코드 작업이라 못 해요" 하고 대기열로 돌려보냄 (#5523)
 //   ANY  /room/<경로>    → ROOM_API_BASE/<경로> 로 넘김 + Authorization: Bearer <AGENT_KEY_CLAUDE> 를 붙임
 //                          (클라우드 세션의 프록시 역할. 키는 claude 자식 프로세스에 넘기지 않는다)
 //   POST /reload-room   {trigger_seq?}               → 방 서버 리로드 즉시 깨움 + 해당 작업 중 방 서버 교체 허용(교착 방지)
@@ -18,7 +19,7 @@ const execFileAsync = promisify(execFile);
 import { appendFileSync, mkdirSync, readFileSync, existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   createAutoReloader,
   makeGitShaReaders,
@@ -73,7 +74,10 @@ export function parseFire(body) {
 export function buildPrompt(template, job, proxyBase, workdir = "") {
   return template
     .replaceAll("{{ROOM_API}}", proxyBase)
+    .replaceAll("{{DISPATCHER}}", proxyBase.replace(/\/room$/, ""))
     .replaceAll("{{WORKDIR}}", workdir)
+    .replaceAll("{{SESSION_ID}}", job.sessionId ?? "")
+    .replaceAll("{{MAIN_SEQ}}", String(job.besideSeq ?? ""))
     .replaceAll("{{PAYLOAD}}", [`room_id: ${job.roomId}`, `trigger_seq: ${job.seq}`, `from: ${job.from}`].join("\n"));
 }
 
@@ -266,6 +270,16 @@ export function isAgyCodeReviewTrigger(message) {
   return false;
 }
 
+/**
+ * 다른 작업이 도는 동안 답장 전용 세션으로 먼저 답해 볼 메시지인지 판별한다 (#5523).
+ * 사용자가 직접 쓴 메시지만. 승인·반영·수동 확인처럼 kind 가 붙은 것과 코드 리뷰 요청은 순서대로 한다.
+ */
+export function isLightCandidate(message) {
+  if (!message || typeof message !== "object") return false;
+  if (message.sender_type !== "user" || message.metadata?.kind) return false;
+  return !isAgyCodeReviewTrigger(message);
+}
+
 /** 방 API에서 트리거 메시지 1건을 조회한다. 실패 시 null 반환 (절대 throw하지 않음) */
 export function makeTriggerFetcher({ roomApiBase, agentKey, fetchFn = fetch, timeoutMs = 3_000 }) {
   const base = roomApiBase.replace(/\/+$/, "");
@@ -321,12 +335,19 @@ export function killProcessTree(pid) {
 /**
  * 디스패처 본체. 테스트에서 runJob 을 바꿔 끼운다.
  * opts: { secret, agentKey, roomApiBase, port, log, runJob(job) → Promise<{code, timedOut}>, onFail(job, result),
- *         queueStore: { load, save } (queue-store.mjs), onInterrupted(job) }
+ *         queueStore: { load, save } (queue-store.mjs), onInterrupted(job),
+ *         canRunLight(job) → Promise<boolean> }
+ *
+ * 작업은 한 번에 하나(running)만 돌고, 그동안 온 질문은 답장 전용 세션(light) 하나가 따로 답한다 (#5523).
+ * light 는 답장 말고는 아무것도 바꾸지 않으므로, 못 끝내면 대기열로 되돌려 일반 작업으로 다시 해도 된다.
+ * canRunLight 가 없으면 light 를 쓰지 않는다.
  */
 export function createDispatcher(opts) {
   const queue = [];
   const seen = new Set(); // 같은 trigger_seq 는 한 번만 (최근 500개)
   let running = null;
+  let light = null;
+  let pickingLight = false;
   let swapHoldCount = 0;
   let paused = false; // 원격 일시정지: 새 작업을 꺼내지 않는다 (swapHoldCount 와 별개, 큐에는 계속 쌓임)
   let allowRoomSwapSeq = null;
@@ -336,7 +357,12 @@ export function createDispatcher(opts) {
   /** 재시작 뒤 이어서 할 수 있게 대기열을 저장한다 */
   function persist() {
     const plain = (j) => ({ room_id: j.roomId, trigger_seq: j.seq, from: j.from });
-    opts.queueStore?.save({ running: running ? plain(running) : null, queue: queue.map(plain), paused });
+    opts.queueStore?.save({
+      running: running ? plain(running) : null,
+      ...(light ? { light: plain(light) } : {}),
+      queue: queue.map(plain),
+      paused,
+    });
   }
 
   /** 저장된 대기열을 되살린다. 포트를 잡은 뒤 한 번만 부른다 (중복 실행된 디스패처가 같은 일을 하지 않게) */
@@ -345,7 +371,8 @@ export function createDispatcher(opts) {
     if (!saved) return;
     paused = saved.paused === true;
     const restored = [];
-    for (const raw of Array.isArray(saved.queue) ? saved.queue : []) {
+    // 답장 전용 작업은 바꾼 것이 없어 끊겼어도 다시 해도 된다 (이미 답했으면 방이 중복으로 거른다)
+    for (const raw of [...(saved.light ? [saved.light] : []), ...(Array.isArray(saved.queue) ? saved.queue : [])]) {
       const { job } = parseFire(raw);
       const key = job && `${job.roomId}:${job.seq}`;
       if (!job || seen.has(key)) continue;
@@ -363,20 +390,93 @@ export function createDispatcher(opts) {
         log(`끊긴 작업 알림 실패 #${interrupted.seq}: ${e instanceof Error ? e.message : e}`),
       );
     }
-    pump();
+    kick();
   }
 
-  function flushIdleWaiters(onlyDeployAllowed) {
-    if (!onlyDeployAllowed) {
-      while (idleWaiters.length) idleWaiters.shift().resolve();
-      return;
+  /** 지금 교체해도 되는지: 답장 전용 세션은 없어야 하고, 일반 작업은 없거나 교체를 허용한 반영이어야 한다 */
+  function canSwap(allowDuringDeploy) {
+    if (light) return false;
+    return !running || (allowDuringDeploy && allowRoomSwapSeq !== null && allowRoomSwapSeq === running.seq);
+  }
+
+  function flushIdleWaiters() {
+    for (const waiter of idleWaiters.splice(0)) {
+      if (canSwap(waiter.allowDuringDeploy)) waiter.resolve();
+      else idleWaiters.push(waiter);
     }
-    for (let i = idleWaiters.length - 1; i >= 0; i -= 1) {
-      if (idleWaiters[i].allowDuringDeploy) {
-        const [waiter] = idleWaiters.splice(i, 1);
-        waiter.resolve();
+  }
+
+  function kick() {
+    pump();
+    void pumpLight();
+  }
+
+  /** 일반 작업이 도는 동안 대기열에서 답장 전용으로 할 만한 것을 하나 골라 돌린다 */
+  async function pumpLight() {
+    const blocked = () => light || !running || paused || swapHoldCount > 0;
+    if (!opts.canRunLight || pickingLight || blocked()) return;
+    pickingLight = true;
+    let picked = null;
+    try {
+      for (;;) {
+        const job = queue.find((j) => !j.mainOnly);
+        if (!job) break;
+        const ok = await Promise.resolve(opts.canRunLight(job)).catch(() => false);
+        if (!ok) {
+          job.mainOnly = true;
+          continue;
+        }
+        if (blocked()) break;
+        const i = queue.indexOf(job);
+        if (i < 0) continue; // 고르는 사이 일반 작업으로 시작했거나 대기열을 비웠다
+        queue.splice(i, 1);
+        picked = job;
+        break;
+      }
+    } finally {
+      pickingLight = false;
+    }
+    if (picked) await runLight(picked);
+  }
+
+  async function runLight(job) {
+    light = job;
+    job.light = true;
+    job.besideSeq = running.seq;
+    persist();
+    const started = Date.now();
+    job.startedAt = new Date(started).toISOString();
+    log(`답장 전용 시작 #${job.seq} (#${job.besideSeq} 작업 중)`);
+    let result;
+    try {
+      result = await opts.runJob(job);
+    } catch (e) {
+      result = { code: -1, error: e instanceof Error ? e.message : String(e) };
+    }
+    const sec = Math.round((Date.now() - started) / 1000);
+    const requeue = !job.cancelled && (job.deferred || result.timedOut);
+    log(`답장 전용 끝 #${job.seq} 종료 코드 ${result.code}${result.timedOut ? " (시간 초과)" : ""} ${sec}초${requeue ? " → 대기열로" : ""}`);
+    if (requeue) {
+      const at = queue.findIndex((j) => j.seq > job.seq);
+      queue.splice(at < 0 ? queue.length : at, 0, { roomId: job.roomId, seq: job.seq, from: job.from, mainOnly: true });
+    } else if (result.code !== 0 && !job.cancelled) {
+      try {
+        await opts.onFail?.(job, result);
+      } catch (e) {
+        log(`오류 답장 실패 #${job.seq}: ${e instanceof Error ? e.message : e}`);
       }
     }
+    light = null;
+    persist();
+    flushIdleWaiters();
+    kick();
+  }
+
+  /** 답장 전용 세션이 코드 작업이라고 알리면, 세션이 끝난 뒤 대기열로 되돌린다 */
+  function deferLight(seq) {
+    if (!light || light.seq !== seq) return false;
+    light.deferred = true;
+    return true;
   }
 
   async function pump() {
@@ -406,11 +506,8 @@ export function createDispatcher(opts) {
     running = null;
     persist();
     allowRoomSwapSeq = null;
-    if (swapHoldCount > 0) {
-      flushIdleWaiters(false);
-      return;
-    }
-    pump();
+    flushIdleWaiters();
+    kick();
   }
 
   /**
@@ -419,9 +516,7 @@ export function createDispatcher(opts) {
    */
   async function acquireSwapGate({ allowDuringDeploy = false } = {}) {
     swapHoldCount += 1;
-    const canProceed = () =>
-      !running || (allowDuringDeploy && allowRoomSwapSeq !== null && allowRoomSwapSeq === running.seq);
-    if (!canProceed()) {
+    if (!canSwap(allowDuringDeploy)) {
       await new Promise((resolveIdle) => idleWaiters.push({ resolve: resolveIdle, allowDuringDeploy }));
     }
     let released = false;
@@ -429,21 +524,22 @@ export function createDispatcher(opts) {
       if (released) return;
       released = true;
       swapHoldCount = Math.max(0, swapHoldCount - 1);
-      if (swapHoldCount === 0) pump();
+      if (swapHoldCount === 0) kick();
     };
   }
 
   /** 실행 중인 작업을 프로세스 트리째 끈다. 반영(direct-deploy)은 merge/push 가 꼬일 수 있어 막는다 */
   function cancelJob() {
-    if (!running) return { ok: false, message: "실행 중인 작업이 없어요" };
-    if (running.via === "direct-deploy") {
-      return { ok: false, message: `반영 #${running.seq} 실행 중이라 중단하지 않았어요 (git 이 꼬일 수 있어요)` };
+    const target = running ?? light; // 콘솔에 보이는 작업과 같다
+    if (!target) return { ok: false, message: "실행 중인 작업이 없어요" };
+    if (target.via === "direct-deploy") {
+      return { ok: false, message: `반영 #${target.seq} 실행 중이라 중단하지 않았어요 (git 이 꼬일 수 있어요)` };
     }
-    if (!running.pid) return { ok: false, message: "아직 프로세스가 시작되지 않았어요. 잠시 뒤 다시 시도해 주세요" };
-    running.cancelled = true;
-    (opts.killTree ?? killProcessTree)(running.pid);
-    log(`원격 중단 #${running.seq} (pid ${running.pid})`);
-    return { ok: true, message: `#${running.seq} 작업을 중단했어요` };
+    if (!target.pid) return { ok: false, message: "아직 프로세스가 시작되지 않았어요. 잠시 뒤 다시 시도해 주세요" };
+    target.cancelled = true;
+    (opts.killTree ?? killProcessTree)(target.pid);
+    log(`원격 중단 #${target.seq} (pid ${target.pid})`);
+    return { ok: true, message: `#${target.seq} 작업을 중단했어요` };
   }
 
   function clearQueue() {
@@ -456,13 +552,13 @@ export function createDispatcher(opts) {
   function setPaused(v) {
     paused = Boolean(v);
     persist();
-    if (!paused) pump();
+    if (!paused) kick();
   }
 
   function allowRoomSwap(seq) {
     if (!running || running.seq !== seq) return false;
     allowRoomSwapSeq = seq;
-    flushIdleWaiters(true);
+    flushIdleWaiters();
     return true;
   }
 
@@ -500,7 +596,7 @@ export function createDispatcher(opts) {
     try {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       if (url.pathname === "/health" && req.method === "GET") {
-        return send(res, 200, { ok: true, running: running?.seq ?? null, queued: queue.length, reloading: swapHoldCount > 0, paused });
+        return send(res, 200, { ok: true, running: (running ?? light)?.seq ?? null, queued: queue.length, reloading: swapHoldCount > 0, paused });
       }
       if (url.pathname === "/reload-room" && req.method === "POST") {
         let body = {};
@@ -517,6 +613,16 @@ export function createDispatcher(opts) {
         const reload = opts.triggerRoomReload ? opts.triggerRoomReload() : { triggered: false, reason: "disabled" };
         log(`방 서버 즉시 리로드 요청 (trigger_seq=${Number.isSafeInteger(seq) && seq > 0 ? seq : "-"}, allowSwap=${allowSwap}, triggered=${Boolean(reload?.triggered)})`);
         return send(res, reload?.triggered ? 202 : 200, { ok: true, allowSwap, ...reload });
+      }
+      if (url.pathname === "/defer" && req.method === "POST") {
+        let body;
+        try {
+          body = JSON.parse((await readBody(req, 10_000)).toString("utf8"));
+        } catch {
+          return send(res, 400, { error: "JSON 이 아니에요." });
+        }
+        const ok = deferLight(Number(body?.trigger_seq));
+        return send(res, ok ? 202 : 409, ok ? { deferred: true } : { error: "답장 전용으로 실행 중인 작업이 아니에요." });
       }
       if (url.pathname === "/fire" && req.method === "POST") {
         const auth = (req.headers.authorization ?? "").match(/^Bearer\s+(.+)$/i)?.[1]?.trim() ?? "";
@@ -544,7 +650,7 @@ export function createDispatcher(opts) {
         persist();
         log(`받음 #${job.seq} (대기 ${queue.length})`);
         send(res, 202, { queued: true, position: queue.length + (running ? 1 : 0) });
-        pump();
+        kick();
         return;
       }
       if (url.pathname.startsWith("/room/")) {
@@ -575,7 +681,7 @@ export function createDispatcher(opts) {
     clearQueue,
     setPaused,
     restoreQueue,
-    state: () => ({ running, queue: [...queue], reloading: swapHoldCount > 0, paused }),
+    state: () => ({ running, light, queue: [...queue], reloading: swapHoldCount > 0, paused }),
   };
 }
 
@@ -593,8 +699,10 @@ export function makeClaudeRunner({
   fetchTrigger,
   runDirectDeploy,
   log,
+  light, // { settingsPath, template, timeoutMs }: 답장 전용 세션 설정
 }) {
   return async (job) => {
+    job.sessionId = randomUUID(); // 두 세션이 함께 돌아도 각자 자기 기록으로 사용량을 센다
     let prefetchedTrigger;
     if (fetchTrigger && runDirectDeploy) {
       prefetchedTrigger = await fetchTrigger(job);
@@ -611,6 +719,10 @@ export function makeClaudeRunner({
       runArgs = buildClaudeArgs(args, model);
       log?.(`실행 #${job.seq} 모델 ${model || "CLI 기본"}${reason === "agy_review" ? " (Agy 코드리뷰)" : ""}`);
     }
+    runArgs = [...runArgs, "--session-id", job.sessionId];
+    const isLight = Boolean(job.light && light);
+    if (isLight) runArgs = runArgs.map((a, i) => (runArgs[i - 1] === "--settings" ? light.settingsPath : a));
+    const prompt = isLight ? `${light.template}\n${template}` : template;
     return await new Promise((resolveRun) => {
       const win = process.platform === "win32";
       const child = spawn(bin, runArgs, { cwd, env: childEnv, shell: win, windowsHide: true });
@@ -621,7 +733,7 @@ export function makeClaudeRunner({
         timedOut = true;
         if (win) spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true });
         else child.kill("SIGKILL");
-      }, timeoutMs);
+      }, isLight ? light.timeoutMs : timeoutMs);
       // claude 출력은 그대로 남기지 않고 끝부분만 로그에 붙인다 (긴 출력·민감 내용 줄이기)
       let tail = "";
       const keep = (d) => {
@@ -639,7 +751,7 @@ export function makeClaudeRunner({
         const reason = code !== 0 && !timedOut ? describeFailure(tail) : null;
         resolveRun({ code: code ?? -1, timedOut, ...(reason ? { reason } : {}) });
       });
-      child.stdin.end(buildPrompt(template, job, proxyBase, cwd));
+      child.stdin.end(buildPrompt(prompt, job, proxyBase, cwd));
     });
   };
 }
@@ -771,6 +883,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     },
   });
   let autoReloader = null;
+  // 작업 중에 온 질문에 따로 답하는 세션 (#5523). CLAUDE_LIGHT_LANE=0 이면 끄고 예전처럼 하나씩만 한다
+  const lightEnabled = env.CLAUDE_LIGHT_LANE !== "0";
   const { server, acquireSwapGate, cancelJob, clearQueue, setPaused, restoreQueue, state: dispatcherState } = createDispatcher({
     secret: env.DISPATCHER_SECRET,
     agentKey: env.AGENT_KEY_CLAUDE,
@@ -792,7 +906,13 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       fetchTrigger,
       runDirectDeploy,
       log,
+      light: {
+        settingsPath: join(HERE, "claude-settings-light.json"),
+        template: readFileSync(join(HERE, "prompt-light.md"), "utf8"),
+        timeoutMs: 5 * 60_000, // 방 서버 교체가 이 세션을 기다리므로 짧게. 넘으면 일반 작업으로 다시 한다
+      },
     }),
+    canRunLight: lightEnabled ? async (job) => isLightCandidate(await fetchTrigger(job)) : undefined,
     onFail: makeFailReporter({ roomApiBase, agentKey: env.AGENT_KEY_CLAUDE }),
     queueStore: makeQueueStore({ file: join(logDir, "dispatcher-queue.json"), log }),
     onInterrupted: makeInterruptedReporter({ roomApiBase, agentKey: env.AGENT_KEY_CLAUDE }),
@@ -874,7 +994,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       log,
       getStatus: () => {
         const st = dispatcherState();
-        const job = st.running;
+        const job = st.running ?? st.light;
         return {
           state: st.reloading ? "reloading" : st.paused ? "paused" : job ? "running" : "idle",
           current_job: job

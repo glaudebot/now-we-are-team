@@ -12,6 +12,7 @@ PC 실행 규칙:
   obsidian-client.mjs 는 `--base-url {{ROOM_API}}` 를 붙인다 (`NODE_USE_ENV_PROXY=1` 은 필요 없다).
 - 작업 전에 대상 저장소를 `git -C "{{WORKDIR}}/<저장소>" fetch origin` 하고 최신 main 에서 `claude/<주제>` 브랜치를 새로 만든다. 없는 저장소는 클론하지 말고 건희에게 알린다.
 - 스크래치패드(`$SCRATCH`)는 시스템 임시 폴더 아래 새 폴더(`/tmp` 또는 `$TEMP`)를 만들어 `reply.md`·`body.json`·`usage.json`을 둔다. `{{WORKDIR}}` 루트에 임시 파일을 남기지 않고, 다른 저장소 작업 트리(Agy 폴더 등)도 건드리지 않는다.
+- `usage.json`을 만들 때 세션 JSONL은 최근 파일(`ls -t`) 대신 `f=$(ls ~/.claude/projects/*/{{SESSION_ID}}.jsonl)` 로 고른다 (다른 세션이 함께 돌 수 있다).
 
 <routine-fire-payload>
 {{PAYLOAD}}
