@@ -685,6 +685,13 @@ export function createDispatcher(opts) {
   };
 }
 
+/**
+ * 답장 전용 세션 제한 시간. 넘으면 일반 작업으로 다시 한다.
+ * 방 서버 교체가 이 세션을 기다리므로, 빌드·교체(약 1분)를 더해도 반영 스크립트의 새 버전 대기(5분,
+ * we-are-not-a-team agy-deploy.mjs 의 DEFAULT_DEPLOY_WAIT_MS)보다 짧아야 한다 (#5627)
+ */
+export const LIGHT_TIMEOUT_MS = 3 * 60_000;
+
 /** 실제 실행: 반영 승인은 LLM 없이 직접 실행하고, 나머지는 작업 폴더에서 claude -p (프롬프트는 stdin). 시간 초과면 프로세스 트리째 끈다 */
 export function makeClaudeRunner({
   bin,
@@ -909,7 +916,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       light: {
         settingsPath: join(HERE, "claude-settings-light.json"),
         template: readFileSync(join(HERE, "prompt-light.md"), "utf8"),
-        timeoutMs: 5 * 60_000, // 방 서버 교체가 이 세션을 기다리므로 짧게. 넘으면 일반 작업으로 다시 한다
+        timeoutMs: LIGHT_TIMEOUT_MS,
       },
     }),
     canRunLight: lightEnabled ? async (job) => isLightCandidate(await fetchTrigger(job)) : undefined,

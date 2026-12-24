@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { buildPrompt, createDispatcher, isLightCandidate, makeClaudeRunner } from "./server.mjs";
+import { LIGHT_TIMEOUT_MS, buildPrompt, createDispatcher, isLightCandidate, makeClaudeRunner } from "./server.mjs";
 
 const SECRET = "s".repeat(32);
 const ROOM = "19841971-052b-4a4b-bd8a-66f8a5a47032";
@@ -201,6 +201,10 @@ test("makeClaudeRunner: 답장 전용이면 설정·프롬프트를 바꾸고, �
   });
   assert.equal((await run({ roomId: ROOM, seq: 1, from: "" })).code, 11);
   assert.equal((await run({ roomId: ROOM, seq: 2, from: "", light: true })).code, 10);
+});
+
+test("답장 전용 제한 시간: 빌드·교체 여유 2분을 더해도 반영 확인 대기 5분을 넘지 않는다", () => {
+  assert.ok(LIGHT_TIMEOUT_MS + 2 * 60_000 <= 5 * 60_000);
 });
 
 test("답장 전용 프롬프트·설정: 치환이 남지 않고 쓰기 도구를 막는다", () => {
