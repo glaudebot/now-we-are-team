@@ -26,7 +26,7 @@ powershell -ExecutionPolicy Bypass -File host\install-task.ps1 # 로그온 자�
 powershell -ExecutionPolicy Bypass -File host\install-watchdog.ps1 # 5분마다 자동 복구 등록 (일반 권한)
 ```
 - `host\stop.ps1`: 방 서버 끄기. `host\reload.ps1`: 옆 폴더(`nwat-room-next`)에서 빌드한 뒤 최소 중단으로 교체 (보통 디스패처가 자동 실행)
-- **자동 복구** (`host\watchdog.ps1`, 작업 `nwat-watchdog`): 5분마다 방 서버·디스패처 포트를 보고 꺼진 것만 켜요. 리로드 중이거나 `stop.ps1` 로 끈 동안에는 쉬고, `start.ps1` 을 실행하면 다시 지켜요. 디스패처만 따로 끄면 5분 안에 다시 켜져요. 켠 기록은 `host\logs\watchdog.log`
+- **자동 복구** (`host\watchdog.ps1`, 작업 `nwat-watchdog`): 5분마다 방 서버·디스패처를 보고 꺼진 것을 켜요. 떠 있어도 세 번 이어서 응답이 없으면 끄고 다시 켜요 (오류 응답은 살아 있는 것으로 봐요). 리로드 중이거나 `stop.ps1` 로 끈 동안에는 쉬고, `start.ps1` 을 실행하면 다시 지켜요. 디스패처만 따로 끄면 5분 안에 다시 켜져요. 켠 기록은 `host\logs\watchdog.log`
 - 방 서버는 `127.0.0.1` 에만 열려요 (같은 Wi-Fi 에서 3100 으로 못 들어옴). 밖에서는 공개 주소로만 써요
 - 방 앱 위치 기본값: `C:\dev\nwat-room` (`-RoomDir` 로 바꿀 수 있어요)
 - 로그: `host\logs\room.log`, `host\logs\dispatcher.log`
@@ -47,6 +47,7 @@ powershell -ExecutionPolicy Bypass -File host\install-watchdog.ps1 # 5분마다 
 Node 내장 모듈만 써요. Funnel·LAN 에는 열지 않아요.
 - `POST /fire` `{room_id, trigger_seq}`: @claude 깨움을 큐에 넣고 PC 에서 `claude -p` 를 돌려요 (`host/dispatcher/prompt.md`).
   모델은 기본 sonnet, Agy 코드 리뷰만 `claude-opus-5-6` (`CLAUDE_MODEL`·`CLAUDE_REVIEW_MODEL`)
+- 실행이 실패하면 방에 알려요. 사용 한도(풀리는 시각 포함)·로그인·서버 오류처럼 아는 원인이면 원인도 적어요 (`fail-reason.mjs`, 출력 원문은 올리지 않아요)
 - 반영 승인(`✓ 반영 승인합니다 (#N)`)은 LLM 없이 방 앱의 `scripts/claude-deploy.mjs` 를 바로 실행해요 (0토큰)
 - `POST /fire` `{agent:"agy"}`: Agy 워커 `127.0.0.1:3102/wake` 로 넘겨요
 - `/room/<경로>`: 방 서버로 넘기면서 `AGENT_KEY_CLAUDE` 를 붙여요 (`claude` 자식 프로세스에는 키를 넘기지 않음)

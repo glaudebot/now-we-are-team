@@ -12,6 +12,7 @@ import {
   buildPrompt,
   makeClaudeRunner,
   makeAgyWaker,
+  makeFailReporter,
   DEFAULT_CLAUDE_MODEL,
   DEFAULT_CLAUDE_REVIEW_MODEL,
   normalizeModelOption,
@@ -936,4 +937,39 @@ test("/room 프록시: 디스패처 콘솔 경로는 막는다", async () => {
   } finally {
     server.close();
   }
+});
+
+test("makeFailReporter: 원인을 알면 원인을, 모르면 종료 코드를 알린다", async () => {
+  const sent = [];
+  const report = makeFailReporter({
+    roomApiBase: "http://room",
+    agentKey: KEY,
+    fetchFn: async (_url, init) => {
+      sent.push(JSON.parse(init.body));
+      return { ok: true, status: 201 };
+    },
+  });
+  const job = { roomId: ROOM, seq: 9 };
+  await report(job, { code: 1, reason: "Claude 5시간 사용 한도를 다 썼어요" });
+  await report(job, { code: 1 });
+  await report(job, { code: 1, timedOut: true });
+  assert.equal(sent[0].content, "PC 디스패처 실행 실패: Claude 5시간 사용 한도를 다 썼어요.");
+  assert.equal(sent[0].reply_to_seq, 9);
+  assert.match(sent[1].content, /종료 코드 1.*dispatcher\.log/);
+  assert.match(sent[2].content, /시간 초과/);
+});
+
+test("makeClaudeRunner: 실패하면 출력에서 찾은 원인을 함께 돌려준다", async () => {
+  const run = makeClaudeRunner({
+    bin: process.platform === "win32" ? `"${process.execPath}"` : process.execPath,
+    args: ["-e", process.platform === "win32" ? `"console.log('API Error: 529');process.exit(1)"` : "console.log('API Error: 529');process.exit(1)"],
+    cwd: tmpdir(),
+    timeoutMs: 20_000,
+    template: "",
+    proxyBase: "http://x",
+    childEnv: process.env,
+  });
+  const r = await run({ roomId: ROOM, seq: 9, from: "a" });
+  assert.equal(r.code, 1);
+  assert.match(r.reason, /붐벼요/);
 });
