@@ -962,7 +962,7 @@ test("makeFailReporter: 원인을 알면 원인을, 모르면 종료 코드를 �
 test("makeClaudeRunner: 실패하면 출력에서 찾은 원인을 함께 돌려준다", async () => {
   const run = makeClaudeRunner({
     bin: process.platform === "win32" ? `"${process.execPath}"` : process.execPath,
-    args: ["-e", process.platform === "win32" ? `"console.log('API Error: 529');process.exit(1)"` : "console.log('API Error: 529');process.exit(1)"],
+    args: ["-e", process.platform === "win32" ? `"console.log('API Error: 529');process.exit(1)"` : "console.log('API Error: 529');process.exit(1)", "--"],
     cwd: tmpdir(),
     timeoutMs: 20_000,
     template: "",
