@@ -30,6 +30,7 @@ import { makeHostShaReaders, makeSelfUpdater } from "./self-update.mjs";
 import { createRemote } from "./remote.mjs";
 import { makeQueueStore } from "./queue-store.mjs";
 import { describeFailure } from "./fail-reason.mjs";
+import { makeMeetingChecker, makeModeResolver, parseModes } from "./modes.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HOST_DIR = resolve(HERE, "..");
@@ -115,9 +116,9 @@ export function baseClaudeArgs(permissionMode, settingsPath) {
   ];
 }
 
-/** 기본 CLI 인자에 --model 을 안전하게 붙인다 */
-export function buildClaudeArgs(baseArgs, model) {
-  return model ? [...baseArgs, "--model", model] : [...baseArgs];
+/** 기본 CLI 인자에 --model·--effort 를 안전하게 붙인다 */
+export function buildClaudeArgs(baseArgs, model, effort = "") {
+  return [...baseArgs, ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : [])];
 }
 
 /**
@@ -302,7 +303,7 @@ export function makeTriggerFetcher({ roomApiBase, agentKey, fetchFn = fetch, tim
   };
 }
 
-/** 트리거 성격에 따라 실행 모델을 고른다 */
+/** 트리거 성격에 따라 실행 모델을 고른다. 모드(modes.mjs)를 껐거나 modes.json 을 못 읽을 때만 쓴다 */
 export function makeModelResolver({ defaultModel, reviewModel, fetchTrigger, log }) {
   return async (job, prefetchedTrigger) => {
     if (!reviewModel || reviewModel === defaultModel) {
@@ -722,9 +723,10 @@ export function makeClaudeRunner({
     }
     let runArgs = args;
     if (resolveModel) {
-      const { model, reason } = await resolveModel(job, prefetchedTrigger);
-      runArgs = buildClaudeArgs(args, model);
-      log?.(`실행 #${job.seq} 모델 ${model || "CLI 기본"}${reason === "agy_review" ? " (Agy 코드리뷰)" : ""}`);
+      const { model, effort, name, reason } = await resolveModel(job, prefetchedTrigger);
+      runArgs = buildClaudeArgs(args, model, effort);
+      const why = { agy_review: " (Agy 코드리뷰)", room: " (방 지정)" }[reason] ?? "";
+      log?.(`실행 #${job.seq} ${name ? `모드 ${name}, ` : ""}모델 ${model || "CLI 기본"}${effort ? `, 노력강도 ${effort}` : ""}${why}`);
     }
     runArgs = [...runArgs, "--session-id", job.sessionId];
     const isLight = Boolean(job.light && light);
@@ -860,7 +862,25 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     process.exit(1);
   }
   const fetchTrigger = makeTriggerFetcher({ roomApiBase, agentKey: env.AGENT_KEY_CLAUDE });
-  const resolveModel = makeModelResolver({ defaultModel, reviewModel, fetchTrigger, log });
+  // 모드별 모델·노력강도 (#5996). CLAUDE_MODES=0 이거나 modes.json 이 잘못됐으면 예전처럼 모델만 고른다
+  let modeConfig = null;
+  if (env.CLAUDE_MODES !== "0") {
+    try {
+      modeConfig = parseModes(readFileSync(join(HERE, "modes.json"), "utf8"));
+    } catch (e) {
+      log(`modes.json 을 못 읽어 모드 없이 실행해요: ${e instanceof Error ? e.message : e}`);
+    }
+  }
+  const resolveModel = modeConfig
+    ? makeModeResolver({
+        config: modeConfig,
+        defaultModel,
+        fetchTrigger,
+        checkMeeting: makeMeetingChecker({ roomApiBase, agentKey: env.AGENT_KEY_CLAUDE }),
+        isReview: isAgyCodeReviewTrigger,
+        log,
+      })
+    : makeModelResolver({ defaultModel, reviewModel, fetchTrigger, log });
   // 자식 claude 에는 방 키·비밀을 넘기지 않는다 (process.env 에는 원래 없음: .env.local 은 따로 읽음)
   const childEnv = { ...process.env };
   const vercelApiBase = (env.VERCEL_API_BASE || "").replace(/\/+$/, "");
@@ -1025,7 +1045,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
 
   server.listen(port, "127.0.0.1", () => {
     log(
-      `디스패처 시작 127.0.0.1:${port} → 방 ${roomApiBase}, 작업 폴더 ${workdir}, Agy 깨움 ${agyWakeUrl}, 모델 기본=${defaultModel || "CLI 기본"} / Agy리뷰=${reviewModel || "CLI 기본"}`,
+      `디스패처 시작 127.0.0.1:${port} → 방 ${roomApiBase}, 작업 폴더 ${workdir}, Agy 깨움 ${agyWakeUrl}, ${
+        modeConfig
+          ? `모드 ${Object.values(modeConfig.modes).map((m) => `${m.name}=${m.model || defaultModel || "CLI 기본"}/${m.effort || "기본"}`).join(", ")}`
+          : `모델 기본=${defaultModel || "CLI 기본"} / Agy리뷰=${reviewModel || "CLI 기본"}`
+      }`,
     );
     restoreQueue();
     if (remote) {

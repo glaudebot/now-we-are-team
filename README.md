@@ -46,7 +46,10 @@ powershell -ExecutionPolicy Bypass -File host\install-watchdog.ps1 # 5분마다 
 ## 디스패처 (`host/dispatcher/server.mjs`, 127.0.0.1:3101)
 Node 내장 모듈만 써요. Funnel·LAN 에는 열지 않아요.
 - `POST /fire` `{room_id, trigger_seq}`: @claude 깨움을 큐에 넣고 PC 에서 `claude -p` 를 돌려요 (`host/dispatcher/prompt.md`).
-  모델은 기본 sonnet, Agy 코드 리뷰만 `claude-opus-5-6` (`CLAUDE_MODEL`·`CLAUDE_REVIEW_MODEL`)
+- **모드** (#5996, `modes.mjs`): 메시지를 보고 모드를 골라 모델과 노력강도를 정해요. 표와 방별 지정은 `modes.json` 에 있고, main 에 반영되면 자기 갱신으로 적용돼요
+  - 고르는 순서: 방에 정해 둔 모드 → Agy 코드 리뷰 → 회의("회의:" 흐름) → 개발("고고" 같은 진행 지시, 승인, 리뷰 수정 요청) → 대화
+  - 고른 모드는 `host\logs\dispatcher.log` 의 `실행 #번호 모드 …` 줄에 남아요
+  - `CLAUDE_MODES=0` 이거나 `modes.json` 이 잘못됐으면 예전 방식(기본 `CLAUDE_MODEL`, Agy 코드 리뷰만 `CLAUDE_REVIEW_MODEL`)으로 돌아요
 - **답장 전용 세션** (#5523): 작업은 한 번에 하나씩 하고, 그동안 온 사용자 메시지는 세션을 하나 더 띄워 바로 답해요 (`prompt-light.md`, 최대 3분). 파일 수정·git 쓰기는 `claude-settings-light.json` 으로 막아요. 코드 작업이면 `POST /defer` 로 대기열에 돌려보내 순서대로 해요. `CLAUDE_LIGHT_LANE=0` 이면 끄고, 바꾼 뒤에는 디스패처를 재시작해요
 - 실행이 실패하면 방에 알려요. 사용 한도(풀리는 시각 포함)·로그인·서버 오류처럼 아는 원인이면 원인도 적어요 (`fail-reason.mjs`, 출력 원문은 올리지 않아요)
 - 반영 승인(`✓ 반영 승인합니다 (#N)`)은 LLM 없이 방 앱의 `scripts/claude-deploy.mjs` 를 바로 실행해요 (0토큰)

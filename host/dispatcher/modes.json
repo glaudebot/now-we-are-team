@@ -1,0 +1,12 @@
+{
+  "modes": {
+    "chat": { "name": "대화", "model": "claude-opus-5-6", "effort": "medium" },
+    "dev": { "name": "개발", "model": "claude-opus-5-6", "effort": "high" },
+    "review": { "name": "리뷰", "model": "claude-opus-5-6", "effort": "high" },
+    "meeting": { "name": "회의", "model": "claude-opus-5-6", "effort": "high" },
+    "video": { "name": "영상", "model": "claude-opus-5-6", "effort": "high" }
+  },
+  "rooms": {
+    "742778ed-15df-44bb-839e-69cf885de0b8": "video"
+  }
+}
