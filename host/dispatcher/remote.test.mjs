@@ -97,3 +97,21 @@ test("로그 줄의 시크릿을 가린다", () => {
   assert.equal(maskLogLine("x Bearer abcdefghijkl"), "x Bearer ***");
   assert.equal(maskLogLine("AGENT_KEY_CLAUDE=abc123"), "AGENT_KEY_CLAUDE=***");
 });
+
+test("모드 설정을 받으면 넘기고, 바뀌었을 때만 바로 다시 보고한다", async () => {
+  for (const changed of [true, false]) {
+    const got = [];
+    let posts = 0;
+    const remote = createRemote({
+      roomApiBase: "http://x",
+      agentKey: "k",
+      fetchFn: async () => (posts++, { ok: true, json: async () => ({ pending_command: null, modes: { claude: {} } }) }),
+      getStatus: () => ({ state: "idle" }),
+      onModes: (m) => (got.push(m), changed),
+      controls: {},
+    });
+    await remote.tick();
+    assert.deepEqual(got, [{ claude: {} }]);
+    assert.equal(posts, changed ? 2 : 1);
+  }
+});

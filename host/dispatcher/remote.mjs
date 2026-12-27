@@ -40,6 +40,7 @@ export function readLogTail(file, maxLines = 40, readFn = readFileSync, statFn =
  * deps:
  *  roomApiBase, agentKey, intervalMs, fetchFn, log, logFile
  *  getStatus() → { state, current_job, queue_length, reported }   (디스패처 상태)
+ *  onModes(settings) → 바뀌었으면 true   (웹에서 바꾼 모드 설정. 서버가 못 읽었으면 부르지 않는다)
  *  controls: { pause(), resume(), cancelJob() → {ok,message}, clearQueue() → n, reloadRoom() → {triggered,reason?},
  *              acquireSwapGate() → release fn, selfUpdater: { prepare(), swap() } }
  */
@@ -52,6 +53,7 @@ export function createRemote(deps) {
     log = () => {},
     logFile,
     getStatus,
+    onModes,
     controls,
     now = () => new Date().toISOString(),
   } = deps;
@@ -188,6 +190,8 @@ export function createRemote(deps) {
       const body = snapshot(pendingAck ? { ack_command_result: pendingAck } : {});
       const json = await post(body);
       if (pendingAck) pendingAck = null;
+      // 바뀐 표를 다음 주기까지 기다리지 않고 바로 알린다 (설정 화면의 '적용됨')
+      if (json?.modes && onModes?.(json.modes)) await post(snapshot());
       if (json?.pending_command) await handle(json.pending_command);
     } catch (e) {
       // 방 서버 리로드 중 등 일시 실패는 조용히 재시도

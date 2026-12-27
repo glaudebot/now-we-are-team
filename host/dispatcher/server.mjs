@@ -30,7 +30,7 @@ import { makeHostShaReaders, makeSelfUpdater } from "./self-update.mjs";
 import { createRemote } from "./remote.mjs";
 import { makeQueueStore } from "./queue-store.mjs";
 import { describeFailure } from "./fail-reason.mjs";
-import { makeMeetingChecker, makeModeResolver, parseModes } from "./modes.mjs";
+import { createModeStore, describeModes, makeMeetingChecker, makeModeResolver, parseModes } from "./modes.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HOST_DIR = resolve(HERE, "..");
@@ -278,6 +278,8 @@ export function isAgyCodeReviewTrigger(message) {
 export function isLightCandidate(message) {
   if (!message || typeof message !== "object") return false;
   if (message.sender_type !== "user" || message.metadata?.kind) return false;
+  // 입력창에서 작업 모드를 직접 골랐으면 제 모드로 끝까지 하게 순서를 기다린다 (#6017)
+  if (["dev", "review", "video"].includes(message.metadata?.mode)) return false;
   return !isAgyCodeReviewTrigger(message);
 }
 
@@ -725,7 +727,7 @@ export function makeClaudeRunner({
     if (resolveModel) {
       const { model, effort, name, reason } = await resolveModel(job, prefetchedTrigger);
       runArgs = buildClaudeArgs(args, model, effort);
-      const why = { agy_review: " (Agy 코드리뷰)", room: " (방 지정)" }[reason] ?? "";
+      const why = { agy_review: " (Agy 코드리뷰)", room: " (방 지정)", chosen: " (직접 고름)" }[reason] ?? "";
       log?.(`실행 #${job.seq} ${name ? `모드 ${name}, ` : ""}모델 ${model || "CLI 기본"}${effort ? `, 노력강도 ${effort}` : ""}${why}`);
     }
     runArgs = [...runArgs, "--session-id", job.sessionId];
@@ -871,9 +873,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       log(`modes.json 을 못 읽어 모드 없이 실행해요: ${e instanceof Error ? e.message : e}`);
     }
   }
-  const resolveModel = modeConfig
+  // 웹 /worker 의 모드 설정에서 바꾼 값은 하트비트(시작 3초 뒤부터)로 받아 덮는다. 그 전에는 기본 표를 쓴다
+  const modeStore = modeConfig ? createModeStore({ base: modeConfig, defaultModel, log }) : null;
+  const resolveModel = modeStore
     ? makeModeResolver({
-        config: modeConfig,
+        getConfig: modeStore.get,
         defaultModel,
         fetchTrigger,
         checkMeeting: makeMeetingChecker({ roomApiBase, agentKey: env.AGENT_KEY_CLAUDE }),
@@ -1028,9 +1032,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
             ? { seq: job.seq, room_id: job.roomId, started_at: job.startedAt ?? new Date().toISOString(), pid: job.pid ?? null, via: job.via ?? null }
             : null,
           queue_length: st.queue.length,
-          reported: { ...reported, roomReloading: st.reloading },
+          reported: { ...reported, roomReloading: st.reloading, ...(modeStore ? { modeTable: modeStore.report() } : {}) },
         };
       },
+      onModes: (settings) => modeStore?.apply(settings) ?? false,
       controls: {
         pause: () => setPaused(true),
         resume: () => setPaused(false),
@@ -1047,7 +1052,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     log(
       `디스패처 시작 127.0.0.1:${port} → 방 ${roomApiBase}, 작업 폴더 ${workdir}, Agy 깨움 ${agyWakeUrl}, ${
         modeConfig
-          ? `모드 ${Object.values(modeConfig.modes).map((m) => `${m.name}=${m.model || defaultModel || "CLI 기본"}/${m.effort || "기본"}`).join(", ")}`
+          ? `모드 ${describeModes(modeConfig, defaultModel)}`
           : `모델 기본=${defaultModel || "CLI 기본"} / Agy리뷰=${reviewModel || "CLI 기본"}`
       }`,
     );
