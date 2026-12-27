@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { isGoOrder, makeMeetingChecker, makeModeResolver, parseModes, pickMode } from "./modes.mjs";
+import { applyModeSettings, createModeStore, isGoOrder, makeMeetingChecker, makeModeResolver, parseModes, pickMode } from "./modes.mjs";
 import { buildClaudeArgs, isAgyCodeReviewTrigger } from "./server.mjs";
 
 const ROOM = "19841971-052b-4a4b-bd8a-66f8a5a47032";
@@ -55,7 +55,7 @@ test("makeModeResolver: 방 지정이 먼저, 조회 실패는 대화, 회의 �
   let fetched = 0;
   let checked = 0;
   const resolve = makeModeResolver({
-    config,
+    getConfig: () => config,
     defaultModel: "sonnet",
     fetchTrigger: async () => (fetched++, trigger),
     checkMeeting: async () => (checked++, true),
@@ -64,7 +64,7 @@ test("makeModeResolver: 방 지정이 먼저, 조회 실패는 대화, 회의 �
   assert.deepEqual(await resolve({ roomId: VIDEO_ROOM, seq: 10 }), {
     mode: "video", name: "영상", model: "claude-opus-5-6", effort: "high", reason: "room",
   });
-  assert.equal(fetched, 0);
+  assert.equal(fetched, 1);
   assert.equal((await resolve({ roomId: ROOM, seq: 10 })).mode, "dev");
   trigger = null;
   assert.equal((await resolve({ roomId: ROOM, seq: 10 }, null)).reason, "fallback");
@@ -73,6 +73,41 @@ test("makeModeResolver: 방 지정이 먼저, 조회 실패는 대화, 회의 �
   assert.equal(checked, 0);
   trigger = { seq: 10, sender_type: "muse", content: "최종안 부탁해요", reply_to_seq: 9 };
   assert.equal((await resolve({ roomId: ROOM, seq: 10 })).mode, "meeting");
+});
+
+test("makeModeResolver: 직접 고른 모드가 방 지정보다 먼저고, 사용자 메시지의 아는 모드만 본다", async () => {
+  const resolve = makeModeResolver({
+    getConfig: () => config,
+    defaultModel: "sonnet",
+    fetchTrigger: async () => null,
+    checkMeeting: async () => false,
+    isReview: isAgyCodeReviewTrigger,
+  });
+  const chosen = await resolve({ roomId: VIDEO_ROOM, seq: 10 }, user("이거 뭐야?", { metadata: { mode: "chat" } }));
+  assert.deepEqual([chosen.mode, chosen.reason], ["chat", "chosen"]);
+  assert.equal((await resolve({ roomId: ROOM, seq: 10 }, user("고고", { metadata: { mode: "toString" } }))).mode, "dev");
+  assert.equal((await resolve({ roomId: ROOM, seq: 10 }, { sender_type: "pickle", content: "안녕", metadata: { mode: "dev" } })).mode, "chat");
+  assert.equal((await resolve({ roomId: VIDEO_ROOM, seq: 10 })).mode, "video"); // 조회 실패해도 방 지정은 지킨다
+});
+
+test("applyModeSettings·createModeStore: 바꾼 값만 덮고 틀린 값은 기본값, 비우면 되돌아온다", () => {
+  const next = applyModeSettings(config, {
+    names: { chat: "잡담" },
+    claude: { dev: { model: "claude-fable-5-2", effort: "max" }, chat: { model: "a & calc", effort: "very" }, review: { model: "--resume" } },
+  });
+  assert.deepEqual(next.modes.dev, { name: "개발", model: "claude-fable-5-2", effort: "max" });
+  assert.deepEqual(next.modes.chat, { ...config.modes.chat, name: "잡담" });
+  assert.deepEqual(next.modes.review, config.modes.review);
+  assert.deepEqual(next.rooms, config.rooms);
+
+  const store = createModeStore({ base: config, defaultModel: "sonnet" });
+  assert.equal(store.apply({}), false);
+  assert.equal(store.apply({ claude: { dev: { effort: "max" } } }), true);
+  assert.equal(store.get().modes.dev.effort, "max");
+  assert.equal(store.report().active.dev.effort, "max");
+  assert.equal(store.report().defaults.dev.effort, "high");
+  assert.equal(store.apply({}), true);
+  assert.deepEqual(store.get(), config);
 });
 
 test("makeMeetingChecker: 앞선 최근 사용자 메시지만 본다. 오류는 false", async () => {

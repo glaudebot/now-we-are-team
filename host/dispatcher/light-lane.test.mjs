@@ -54,6 +54,8 @@ test("isLightCandidate: 사용자가 직접 쓴 메시지만", () => {
   assert.equal(isLightCandidate({ ...user, metadata: { kind: "approval_decision" } }), false);
   assert.equal(isLightCandidate({ ...user, content: "agy/fix-x 브랜치 리뷰해줘" }), false);
   assert.equal(isLightCandidate({ ...user, sender_type: "agy" }), false);
+  assert.equal(isLightCandidate({ ...user, metadata: { mode: "dev" } }), false);
+  assert.equal(isLightCandidate({ ...user, metadata: { mode: "chat" } }), true);
   assert.equal(isLightCandidate(null), false); // 조회 실패
 });
 

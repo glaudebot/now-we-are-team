@@ -47,7 +47,8 @@ powershell -ExecutionPolicy Bypass -File host\install-watchdog.ps1 # 5분마다 
 Node 내장 모듈만 써요. Funnel·LAN 에는 열지 않아요.
 - `POST /fire` `{room_id, trigger_seq}`: @claude 깨움을 큐에 넣고 PC 에서 `claude -p` 를 돌려요 (`host/dispatcher/prompt.md`).
 - **모드** (#5996, `modes.mjs`): 메시지를 보고 모드를 골라 모델과 노력강도를 정해요. 표와 방별 지정은 `modes.json` 에 있고, main 에 반영되면 자기 갱신으로 적용돼요
-  - 고르는 순서: 방에 정해 둔 모드 → Agy 코드 리뷰 → 회의("회의:" 흐름) → 개발("고고" 같은 진행 지시, 승인, 리뷰 수정 요청) → 대화
+  - 웹 `/worker` 의 모드 설정에서 이름·모델·노력강도를 바꾸면 20초 안에 하트비트로 받아 `modes.json` 위에 덮어요 (#6017). 바꾼 값은 방 앱 DB 에 있어요
+  - 고르는 순서: 입력창에서 직접 고른 모드 → 방에 정해 둔 모드 → Agy 코드 리뷰 → 회의("회의:" 흐름) → 개발("고고" 같은 진행 지시, 승인, 리뷰 수정 요청) → 대화
   - 고른 모드는 `host\logs\dispatcher.log` 의 `실행 #번호 모드 …` 줄에 남아요
   - `CLAUDE_MODES=0` 이거나 `modes.json` 이 잘못됐으면 예전 방식(기본 `CLAUDE_MODEL`, Agy 코드 리뷰만 `CLAUDE_REVIEW_MODEL`)으로 돌아요
 - **답장 전용 세션** (#5523): 작업은 한 번에 하나씩 하고, 그동안 온 사용자 메시지는 세션을 하나 더 띄워 바로 답해요 (`prompt-light.md`, 최대 3분). 파일 수정·git 쓰기는 `claude-settings-light.json` 으로 막아요. 코드 작업이면 `POST /defer` 로 대기열에 돌려보내 순서대로 해요. `CLAUDE_LIGHT_LANE=0` 이면 끄고, 바꾼 뒤에는 디스패처를 재시작해요
