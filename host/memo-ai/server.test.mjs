@@ -98,3 +98,28 @@ test("연결이 끊기면 실행을 멈추고 자리를 돌려준다", async () 
     assert.equal((await post("/organize", MEMO)).status, 200);
   });
 });
+
+test("켜기는 주인만, 아는 PC 에만 신호를 보내고 Claude 를 부르지 않는다", async () => {
+  const sent = [];
+  let fail = false;
+  const wake = async (target) => {
+    if (fail) throw new Error("EACCES 192.168.0.1");
+    sent.push(target);
+  };
+  const run = async () => assert.fail("Claude 를 불렀다");
+  await withServer({ run, wake }, async (post, logs) => {
+    const pc = { pc: "desktop-fig0egd" };
+    assert.equal((await post("/wake", pc, { ...HEADERS, "Tailscale-User-Login": "you@example.com" })).status, 403);
+    const unknown = await post("/wake", { pc: "nwat" });
+    assert.equal(unknown.status, 404);
+    assert.deepEqual(await unknown.json(), { error: "unknown_pc" });
+    assert.equal(sent.length, 0);
+    assert.deepEqual(await (await post("/wake", pc)).json(), { ok: true });
+    assert.equal(sent.length, 1);
+    fail = true;
+    const failed = await post("/wake", pc);
+    assert.equal(failed.status, 502);
+    assert.deepEqual(await failed.json(), { error: "wake_failed" });
+    assert.match(logs[2], /^\/wake 200 /);
+  });
+});

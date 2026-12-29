@@ -5,6 +5,7 @@
 //   POST /ask      {question, memos:[{title, body}]} → {answer, sources:[메모 번호, 1부터]}
 //   POST /command  {text, volume, muted, apps:[이름], folders:[이름], buttons:[이름]}
 //                  → {steps:[{type, value?}], reason}. launch·folder·button 의 value 는 그 목록의 번호 (1부터)
+//   POST /wake     {pc: Tailscale 이름}              → {ok}. 매직 패킷만 보내고 Claude 는 부르지 않는다
 //   GET  /health   → {ok}
 //
 // 메모·질문·시킨 말·답은 메모리에서만 다루고 DB·파일·로그에 쓰지 않는다. 로그에는 경로·결과·걸린 시간만 남긴다.
@@ -15,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { ASK, ORGANIZE, runClaude, toAnswer, toOrganized } from "./claude.mjs";
 import { COMMAND, parseCommand, toCommand } from "./command.mjs";
 import { HttpError, parseInput, readJson, tailscaleOwner } from "./request.mjs";
+import { parseWake, sendWake } from "./wake.mjs";
 
 export const PORT = 3103;
 const MAX_RUNNING = 2;
@@ -25,7 +27,7 @@ const ROUTES = {
 };
 export const PER_HOUR = Object.fromEntries(Object.entries(ROUTES).map(([path, r]) => [path, r.perHour]));
 
-export function createMemoAi({ getOwner = tailscaleOwner, run = runClaude, log = () => {}, now = Date.now } = {}) {
+export function createMemoAi({ getOwner = tailscaleOwner, run = runClaude, wake = sendWake, log = () => {}, now = Date.now } = {}) {
   let owner = null;
   let running = 0;
   const recent = Object.fromEntries(Object.keys(ROUTES).map((path) => [path, []]));
@@ -54,6 +56,17 @@ export function createMemoAi({ getOwner = tailscaleOwner, run = runClaude, log =
 
   async function handle(req, res, path) {
     if (req.method === "GET" && path === "/health") return { ok: true };
+    if (req.method === "POST" && path === "/wake") {
+      await checkUser(req);
+      const target = parseWake(await readJson(req));
+      if (!target) throw new HttpError(404, "unknown_pc");
+      try {
+        await wake(target);
+      } catch {
+        throw new HttpError(502, "wake_failed");
+      }
+      return { ok: true };
+    }
     if (req.method !== "POST" || !Object.hasOwn(ROUTES, path)) throw new HttpError(404, "not_found");
     const route = ROUTES[path];
     await checkUser(req);
@@ -86,7 +99,7 @@ export function createMemoAi({ getOwner = tailscaleOwner, run = runClaude, log =
       body = { error: e instanceof HttpError ? e.message : "ai_failed" };
     }
     if (path !== "/health") {
-      const known = Object.hasOwn(ROUTES, path) ? path : "(모르는 경로)";
+      const known = path === "/wake" || Object.hasOwn(ROUTES, path) ? path : "(모르는 경로)";
       log(`${known} ${status}${why} ${now() - started}ms`);
     }
     if (res.destroyed) return;
