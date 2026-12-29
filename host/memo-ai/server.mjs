@@ -1,26 +1,34 @@
-// not-a-memo 메모 AI 서버. 폰 → Tailscale Serve(:8444, tailnet 안에서만) → 127.0.0.1:3103 → claude -p
+// 폰 앱(not-a-memo, not-a-remote)용 AI 서버. 폰 → Tailscale Serve(:8444, tailnet 안에서만) → 127.0.0.1:3103 → claude -p
 // 의존성 없음 (Node 내장만). 실행: node host/memo-ai/server.mjs  (start.ps1 이 띄운다)
 //
 //   POST /organize {title, body}                     → {title, summary, tags}
 //   POST /ask      {question, memos:[{title, body}]} → {answer, sources:[메모 번호, 1부터]}
+//   POST /command  {text, volume, muted, apps:[이름], folders:[이름], buttons:[이름]}
+//                  → {steps:[{type, value?}], reason}. launch·folder·button 의 value 는 그 목록의 번호 (1부터)
 //   GET  /health   → {ok}
 //
-// 메모·질문·답은 메모리에서만 다루고 DB·파일·로그에 쓰지 않는다. 로그에는 경로·결과·걸린 시간만 남긴다.
+// 메모·질문·시킨 말·답은 메모리에서만 다루고 DB·파일·로그에 쓰지 않는다. 로그에는 경로·결과·걸린 시간만 남긴다.
 import { createServer } from "node:http";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ASK, ORGANIZE, runClaude, toAnswer, toOrganized } from "./claude.mjs";
+import { COMMAND, parseCommand, toCommand } from "./command.mjs";
 import { HttpError, parseInput, readJson, tailscaleOwner } from "./request.mjs";
 
 export const PORT = 3103;
 const MAX_RUNNING = 2;
-export const PER_HOUR = { "/organize": 60, "/ask": 20 };
+const ROUTES = {
+  "/organize": { perHour: 60, task: ORGANIZE, parse: (body) => parseInput("/organize", body), finish: toOrganized },
+  "/ask": { perHour: 20, task: ASK, parse: (body) => parseInput("/ask", body), finish: (v, input) => toAnswer(v, input.memos.length) },
+  "/command": { perHour: 60, task: COMMAND, parse: parseCommand, finish: toCommand },
+};
+export const PER_HOUR = Object.fromEntries(Object.entries(ROUTES).map(([path, r]) => [path, r.perHour]));
 
 export function createMemoAi({ getOwner = tailscaleOwner, run = runClaude, log = () => {}, now = Date.now } = {}) {
   let owner = null;
   let running = 0;
-  const recent = { "/organize": [], "/ask": [] };
+  const recent = Object.fromEntries(Object.keys(ROUTES).map((path) => [path, []]));
 
   /** Tailscale Serve 가 붙이는 계정 헤더를 본다 (밖에서 넣은 값은 Serve 가 지운다). 주인을 모르면 막는다. */
   async function checkUser(req) {
@@ -46,17 +54,17 @@ export function createMemoAi({ getOwner = tailscaleOwner, run = runClaude, log =
 
   async function handle(req, res, path) {
     if (req.method === "GET" && path === "/health") return { ok: true };
-    if (req.method !== "POST" || !Object.hasOwn(PER_HOUR, path)) throw new HttpError(404, "not_found");
+    if (req.method !== "POST" || !Object.hasOwn(ROUTES, path)) throw new HttpError(404, "not_found");
+    const route = ROUTES[path];
     await checkUser(req);
-    const input = parseInput(path, await readJson(req));
+    const input = route.parse(await readJson(req));
     if (!input) throw new HttpError(400, "bad_request");
     takeSlot(path);
     // 앱에서 AI 를 끄거나 잠기면 연결이 끊긴다. 그때 실행 중인 Claude 도 멈춘다.
     const gone = new AbortController();
     res.on("close", () => gone.abort());
     try {
-      const value = await run(path === "/ask" ? ASK : ORGANIZE, input, gone.signal);
-      const result = path === "/ask" ? toAnswer(value, input.memos.length) : toOrganized(value);
+      const result = route.finish(await run(route.task, input, gone.signal), input);
       if (!result) throw new Error("claude gave no usable value");
       return result;
     } finally {
@@ -78,7 +86,7 @@ export function createMemoAi({ getOwner = tailscaleOwner, run = runClaude, log =
       body = { error: e instanceof HttpError ? e.message : "ai_failed" };
     }
     if (path !== "/health") {
-      const known = Object.hasOwn(PER_HOUR, path) ? path : "(모르는 경로)";
+      const known = Object.hasOwn(ROUTES, path) ? path : "(모르는 경로)";
       log(`${known} ${status}${why} ${now() - started}ms`);
     }
     if (res.destroyed) return;
