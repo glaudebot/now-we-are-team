@@ -339,7 +339,7 @@ export function killProcessTree(pid) {
  * 디스패처 본체. 테스트에서 runJob 을 바꿔 끼운다.
  * opts: { secret, agentKey, roomApiBase, port, log, runJob(job) → Promise<{code, timedOut}>, onFail(job, result),
  *         queueStore: { load, save } (queue-store.mjs), onInterrupted(job),
- *         canRunLight(job) → Promise<boolean> }
+ *         canRunLight(job) → Promise<boolean>, onRequeue(job, mainSeq) }
  *
  * 작업은 한 번에 하나(running)만 돌고, 그동안 온 질문은 답장 전용 세션(light) 하나가 따로 답한다 (#5523).
  * light 는 답장 말고는 아무것도 바꾸지 않으므로, 못 끝내면 대기열로 되돌려 일반 작업으로 다시 해도 된다.
@@ -462,6 +462,13 @@ export function createDispatcher(opts) {
     if (requeue) {
       const at = queue.findIndex((j) => j.seq > job.seq);
       queue.splice(at < 0 ? queue.length : at, 0, { roomId: job.roomId, seq: job.seq, from: job.from, mainOnly: true });
+      // 앞 작업이 이미 끝났으면 곧바로 시작하니 알리지 않는다
+      if (running) {
+        const mainSeq = running.seq;
+        Promise.resolve()
+          .then(() => opts.onRequeue?.(job, mainSeq))
+          .catch((e) => log(`대기 안내 실패 #${job.seq}: ${e instanceof Error ? e.message : e}`));
+      }
     } else if (result.code !== 0 && !job.cancelled) {
       try {
         await opts.onFail?.(job, result);
@@ -806,6 +813,26 @@ export function makeFailReporter({ roomApiBase, agentKey, fetchFn = fetch }) {
   };
 }
 
+/**
+ * 답장 전용 세션이 대기열로 돌려보낸 메시지를 방에 한 줄로 알린다 (AI 없이, #6914).
+ * 나중에 올릴 진짜 답장이 중복으로 걸러지지 않게 트리거에 답장으로 달지 않는다 (같은 트리거 답장은 하나만 받음).
+ */
+export function makeRequeueReporter({ roomApiBase, agentKey, fetchFn = fetch }) {
+  return async (job, mainSeq) => {
+    const res = await fetchFn(`${roomApiBase}/api/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${agentKey}` },
+      body: JSON.stringify({
+        roomId: job.roomId,
+        content: `#${job.seq}은 지금 하는 #${mainSeq} 작업이 끝나면 이어서 할게요.`,
+        metadata: { kind: "light_requeued", trigger_seq: job.seq },
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw new Error(`알림 ${res.status}`);
+  };
+}
+
 /** 디스패처가 꺼지며 끊긴 작업을 방에 알린다. 남은 claude 가 답할 수도 있어 트리거에 답장으로 달지 않는다 (같은 트리거 답장은 하나만 받음) */
 export function makeInterruptedReporter({ roomApiBase, agentKey, fetchFn = fetch }) {
   return async (job) => {
@@ -946,6 +973,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     canRunLight: lightEnabled ? async (job) => isLightCandidate(await fetchTrigger(job)) : undefined,
     onFail: makeFailReporter({ roomApiBase, agentKey: env.AGENT_KEY_CLAUDE }),
     queueStore: makeQueueStore({ file: join(logDir, "dispatcher-queue.json"), log }),
+    onRequeue: makeRequeueReporter({ roomApiBase, agentKey: env.AGENT_KEY_CLAUDE }),
     onInterrupted: makeInterruptedReporter({ roomApiBase, agentKey: env.AGENT_KEY_CLAUDE }),
     wakeAgy: makeAgyWaker({ url: agyWakeUrl, secret: env.DISPATCHER_SECRET }),
   });
