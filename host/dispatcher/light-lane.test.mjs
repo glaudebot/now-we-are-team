@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { LIGHT_TIMEOUT_MS, buildPrompt, createDispatcher, isLightCandidate, makeClaudeRunner } from "./server.mjs";
+import { LIGHT_TIMEOUT_MS, buildPrompt, createDispatcher, isLightCandidate, makeClaudeRunner, makeRequeueReporter } from "./server.mjs";
 
 const SECRET = "s".repeat(32);
 const ROOM = "19841971-052b-4a4b-bd8a-66f8a5a47032";
@@ -20,6 +20,7 @@ async function until(cond, what) {
 async function setup({ canRunLight = async () => true, queueStore } = {}) {
   const started = [];
   const failed = [];
+  const requeued = [];
   const done = new Map();
   const d = createDispatcher({
     secret: SECRET,
@@ -32,6 +33,7 @@ async function setup({ canRunLight = async () => true, queueStore } = {}) {
       return new Promise((r) => done.set(job.seq, r));
     },
     onFail: async (job) => failed.push(job.seq),
+    onRequeue: async (job, mainSeq) => requeued.push([job.seq, mainSeq]),
   });
   await new Promise((r) => d.server.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${d.server.address().port}`;
@@ -41,6 +43,7 @@ async function setup({ canRunLight = async () => true, queueStore } = {}) {
     ...d,
     started,
     failed,
+    requeued,
     base,
     post,
     fire: (seq) => post("/fire", { room_id: ROOM, trigger_seq: seq, from: "Glaude" }),
@@ -111,10 +114,41 @@ test("/defer 와 시간 초과는 번호 순서대로 대기열에 돌아가 일
     assert.deepEqual(t.state().queue.map((j) => j.seq), [2, 5, 6]);
     t.finish(1);
     await until(() => t.started.includes("main:2"), "돌아온 작업");
+    assert.deepEqual(t.requeued, [[2, 1], [6, 1]]); // 돌려보낼 때마다 한 번씩 알린다
     assert.deepEqual(t.failed, []); // 다시 할 것이라 실패로 알리지 않는다
   } finally {
     t.server.close();
   }
+});
+
+test("앞 작업이 먼저 끝났으면 대기 안내 없이 바로 이어서 한다", async () => {
+  const t = await setup();
+  try {
+    await t.fire(1);
+    await t.fire(2);
+    await until(() => t.started.includes("light:2"), "답장 전용 시작");
+    t.finish(1);
+    await until(() => !t.state().running, "앞 작업 끝");
+    await t.post("/defer", { trigger_seq: 2 });
+    t.finish(2);
+    await until(() => t.started.includes("main:2"), "이어서 시작");
+    assert.deepEqual(t.requeued, []);
+  } finally {
+    t.server.close();
+  }
+});
+
+test("대기 안내는 트리거에 답장으로 달지 않는다", async () => {
+  let sent;
+  const report = makeRequeueReporter({
+    roomApiBase: "http://room",
+    agentKey: "k",
+    fetchFn: async (url, init) => ((sent = { url, body: JSON.parse(init.body) }), { ok: true }),
+  });
+  await report({ roomId: ROOM, seq: 2 }, 1);
+  assert.equal(sent.url, "http://room/api/messages");
+  assert.equal("reply_to_seq" in sent.body, false);
+  assert.match(sent.body.content, /^#2.*#1 작업이 끝나면/);
 });
 
 test("답장 전용이 실패하면 방에 알린다", async () => {
