@@ -54,6 +54,7 @@ Node 내장 모듈만 써요. Funnel·LAN 에는 열지 않아요.
   - **대화 모드에서는 개발하지 않아요** (#7149): 사용자 메시지로 시작한 대화 모드 세션은 `claude-settings-chat.json` 으로 파일 수정 도구와 git 쓰기를 막고, `prompt-chat.md` 대로 조사·답변만 하거나 승인 카드로 물어요. 승인 버튼, "고쳐줘"·"2 진행" 같은 지시, 입력창의 `개발` 선택이 있어야 개발해요. 로그에는 `(개발 잠금)` 으로 남아요
   - 고른 모드는 `host\logs\dispatcher.log` 의 `실행 #번호 모드 …` 줄에 남아요
   - `CLAUDE_MODES=0` 이거나 `modes.json` 이 잘못됐으면 예전 방식(기본 `CLAUDE_MODEL`, Agy 코드 리뷰만 `CLAUDE_REVIEW_MODEL`)으로 돌아요
+- **지침·맥락 미리 넣기** (we-are-not-a-team #7299): 세션을 띄우기 직전에 `CLAUDE_AGENT.md`(origin/main)와 맥락 API 응답을 읽어 프롬프트에 넣어요 (`prefetch.mjs`). 못 읽으면 세션이 예전처럼 직접 읽어요. `host\.env.local` 에 `CLAUDE_PREFETCH=0` 을 넣으면 꺼져요. 답장은 `reply.mjs` 명령 하나로 올려요 (사용량 계산·재시도 포함).
 - **답장 전용 세션** (#5523): 작업은 한 번에 하나씩 하고, 그동안 온 사용자 메시지는 세션을 하나 더 띄워 바로 답해요 (`prompt-light.md`, 최대 3분). 파일 수정·git 쓰기는 `claude-settings-light.json` 으로 막아요. 코드 작업이면 `POST /defer` 로 대기열에 돌려보내 순서대로 하고, 방에 "앞 작업이 끝나면 이어서 할게요" 한 줄을 남겨요 (AI 없이). `CLAUDE_LIGHT_LANE=0` 이면 끄고, 바꾼 뒤에는 디스패처를 재시작해요
 - 실행이 실패하면 방에 알려요. 사용 한도(풀리는 시각 포함)·로그인·서버 오류처럼 아는 원인이면 원인도 적어요 (`fail-reason.mjs`, 출력 원문은 올리지 않아요)
 - 반영 승인(`✓ 반영 승인합니다 (#N)`)은 LLM 없이 방 앱의 `scripts/claude-deploy.mjs` 를 바로 실행해요 (0토큰)

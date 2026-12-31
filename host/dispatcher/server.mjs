@@ -30,6 +30,7 @@ import { makeHostShaReaders, makeSelfUpdater } from "./self-update.mjs";
 import { createRemote } from "./remote.mjs";
 import { makeQueueStore } from "./queue-store.mjs";
 import { describeFailure } from "./fail-reason.mjs";
+import { makePrefetcher } from "./prefetch.mjs";
 import { createModeStore, describeModes, makeMeetingChecker, makeModeResolver, parseModes } from "./modes.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -71,15 +72,19 @@ export function parseFire(body) {
   return { job: { roomId, seq, from } };
 }
 
-/** 프롬프트 틀(prompt.md)에 깨움 값을 넣는다 */
-export function buildPrompt(template, job, proxyBase, workdir = "") {
-  return template
+/** 프롬프트 틀(prompt.md)에 깨움 값을 넣는다. 미리 읽은 글(prefetched)은 치환하지 않고 그대로 끝에 붙인다 */
+export function buildPrompt(template, job, proxyBase, workdir = "", prefetched = "") {
+  const filled = template
+    .replaceAll("{{REPLY_SCRIPT}}", join(HERE, "reply.mjs").replaceAll("\\", "/"))
+    .replaceAll("{{ROOM_ID}}", job.roomId)
+    .replaceAll("{{SEQ}}", String(job.seq))
     .replaceAll("{{ROOM_API}}", proxyBase)
     .replaceAll("{{DISPATCHER}}", proxyBase.replace(/\/room$/, ""))
     .replaceAll("{{WORKDIR}}", workdir)
     .replaceAll("{{SESSION_ID}}", job.sessionId ?? "")
     .replaceAll("{{MAIN_SEQ}}", String(job.besideSeq ?? ""))
     .replaceAll("{{PAYLOAD}}", [`room_id: ${job.roomId}`, `trigger_seq: ${job.seq}`, `from: ${job.from}`].join("\n"));
+  return prefetched ? `${filled}\n${prefetched}\n` : filled;
 }
 
 export const DEFAULT_CLAUDE_MODEL = "sonnet";
@@ -715,6 +720,7 @@ export function makeClaudeRunner({
   resolveModel,
   fetchTrigger,
   runDirectDeploy,
+  prefetch, // (job, { skipFetch }) → 프롬프트 끝에 붙일 지침·맥락 (prefetch.mjs)
   log,
   light, // { settingsPath, template, timeoutMs }: 답장 전용 세션 설정
   chat, // { settingsPath, template }: 개발을 막는 대화 모드 세션 설정 (#7149)
@@ -745,6 +751,7 @@ export function makeClaudeRunner({
     const special = isLight ? light : devLocked ? chat : null; // 답장 전용이 더 좁으니 먼저다
     if (special) runArgs = runArgs.map((a, i) => (runArgs[i - 1] === "--settings" ? special.settingsPath : a));
     const prompt = special ? `${special.template}\n${template}` : template;
+    const prefetched = prefetch ? await prefetch(job, { skipFetch: isLight }) : ""; // 답장 전용은 주 세션과 함께 도니 git fetch 를 겹치지 않는다
     return await new Promise((resolveRun) => {
       const win = process.platform === "win32";
       const child = spawn(bin, runArgs, { cwd, env: childEnv, shell: win, windowsHide: true });
@@ -773,7 +780,7 @@ export function makeClaudeRunner({
         const reason = code !== 0 && !timedOut ? describeFailure(tail) : null;
         resolveRun({ code: code ?? -1, timedOut, ...(reason ? { reason } : {}) });
       });
-      child.stdin.end(buildPrompt(prompt, job, proxyBase, cwd));
+      child.stdin.end(buildPrompt(prompt, job, proxyBase, cwd, prefetched));
     });
   };
 }
@@ -967,6 +974,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       resolveModel,
       fetchTrigger,
       runDirectDeploy,
+      // 지침·맥락 미리 넣기 (we-are-not-a-team #7299). CLAUDE_PREFETCH=0 이면 세션이 예전처럼 직접 읽는다
+      prefetch:
+        env.CLAUDE_PREFETCH === "0"
+          ? undefined
+          : makePrefetcher({ repoDir: deployRepoDir, roomApiBase, agentKey: env.AGENT_KEY_CLAUDE, log }),
       log,
       light: {
         settingsPath: join(HERE, "claude-settings-light.json"),
