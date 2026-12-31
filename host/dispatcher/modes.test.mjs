@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { applyModeSettings, createModeStore, isGoOrder, makeMeetingChecker, makeModeResolver, parseModes, pickMode } from "./modes.mjs";
-import { buildClaudeArgs, isAgyCodeReviewTrigger } from "./server.mjs";
+import { applyModeSettings, createModeStore, isGoOrder, makeMeetingChecker, makeModeResolver, isDevLocked, parseModes, pickMode } from "./modes.mjs";
+import { buildClaudeArgs, buildPrompt, isAgyCodeReviewTrigger, makeClaudeRunner } from "./server.mjs";
 
 const ROOM = "19841971-052b-4a4b-bd8a-66f8a5a47032";
 const VIDEO_ROOM = "742778ed-15df-44bb-839e-69cf885de0b8";
@@ -30,9 +30,9 @@ test("parseModes: 잘못된 모델·노력강도·빠진 모드·없는 방 모�
 });
 
 test("isGoOrder: 실제 방 메시지로 진행 지시와 질문을 가른다", () => {
-  for (const t of ["고고", "모드 고고", "2번 가자", "미해결건 지금 개발하자", "서명키 백업 완료, 캘린더 고고", "영상까지 네온 하이로 바꾸고 1차 진행하자", "@claude 이것도 고쳐줘", "다 반영해줘"])
+  for (const t of ["고고", "모드 고고", "2번 가자", "미해결건 지금 개발하자", "서명키 백업 완료, 캘린더 고고", "영상까지 네온 하이로 바꾸고 1차 진행하자", "@claude 이것도 고쳐줘", "다 반영해줘", "2 진행", "응 진행", "이대로 개발", "1, 3번 진행!", "진행해도 돼", "글자 크게 해줘", "버튼 없애줘"])
     assert.equal(isGoOrder(user(t)), true, t);
-  for (const t of ["이제 남은일은 없지?", "agy모드도 정해줘", "너 동영상도 만들 수 있니?", "할일에 우유 추가해줘", "이거 진행해줘?", "메이플이긴해", "우리만드려고한 모드 아웃라인 말해줘", ""])
+  for (const t of ["이제 남은일은 없지?", "agy모드도 정해줘", "너 동영상도 만들 수 있니?", "할일에 우유 추가해줘", "이거 진행해줘?", "메이플이긴해", "우리만드려고한 모드 아웃라인 말해줘", "", "진행 상황 알려줘", "아직 개발은 하지 말고 방법만 설명해줘", "거기서 개발을하면 어떡해", "명시적인 진행 요청이 있을 때만 진행하면 좋을 것 같은데", "이거 고칠 수 있어?", "나중에 진행하면 돼"])
     assert.equal(isGoOrder(user(t)), false, t);
   assert.equal(isGoOrder({ sender_type: "pickle", content: "@claude 이어서 작업해줘." }), true);
   assert.equal(isGoOrder({ sender_type: "pickle", content: `검증 결과예요. ${"가".repeat(80)} 고쳐줘` }), false);
@@ -62,7 +62,7 @@ test("makeModeResolver: 방 지정이 먼저, 조회 실패는 대화, 회의 �
     isReview: isAgyCodeReviewTrigger,
   });
   assert.deepEqual(await resolve({ roomId: VIDEO_ROOM, seq: 10 }), {
-    mode: "video", name: "영상", model: "claude-opus-5-6", effort: "high", reason: "room",
+    mode: "video", name: "영상", model: "claude-opus-5-6", effort: "high", reason: "room", devLocked: false,
   });
   assert.equal(fetched, 1);
   assert.equal((await resolve({ roomId: ROOM, seq: 10 })).mode, "dev");
@@ -126,4 +126,64 @@ test("makeMeetingChecker: 앞선 최근 사용자 메시지만 본다. 오류는
 test("buildClaudeArgs: --effort 를 붙인다", () => {
   assert.deepEqual(buildClaudeArgs(["-p"], "m", "high"), ["-p", "--model", "m", "--effort", "high"]);
   assert.deepEqual(buildClaudeArgs(["-p"], "", ""), ["-p"]);
+});
+
+test("isGoOrder: 긴 숫자·공백이 이어져도 바로 끝난다 (리뷰 #7180)", () => {
+  const started = performance.now();
+  for (const t of ["1".repeat(5000), "1   ".repeat(2000), "1" + " ".repeat(5000)]) assert.equal(isGoOrder(user(`${t}가`)), false);
+  assert.ok(performance.now() - started < 1000);
+  for (const t of ["2번진행", "1, 3 번으로 진행", "12 진행"]) assert.equal(isGoOrder(user(t)), true, t);
+});
+
+test("isDevLocked: 사용자 메시지로 시작한 대화 모드와 못 읽은 트리거만 막는다 (#7149)", () => {
+  assert.equal(isDevLocked("chat", user("이거 왜 이래")), true);
+  assert.equal(isDevLocked("chat", null), true);
+  assert.equal(isDevLocked("chat", { sender_type: "agy", content: "리뷰: 승인" }), false);
+  for (const id of ["dev", "review", "meeting", "video"]) assert.equal(isDevLocked(id, user("x")), false, id);
+});
+
+test("makeModeResolver: 대화를 직접 고르면 진행 지시여도 잠그고, 개발을 고르면 푼다", async () => {
+  const resolve = makeModeResolver({
+    getConfig: () => config,
+    defaultModel: "",
+    fetchTrigger: async () => null,
+    checkMeeting: async () => false,
+    isReview: isAgyCodeReviewTrigger,
+  });
+  const locked = async (m) => (await resolve({ roomId: ROOM, seq: 10 }, m)).devLocked;
+  assert.equal(await locked(user("고쳐줘", { metadata: { mode: "chat" } })), true);
+  assert.equal(await locked(user("이거 뭐야", { metadata: { mode: "dev" } })), false);
+  assert.equal(await locked(user("고쳐줘")), false);
+  assert.equal(await locked(user("거절", { metadata: { kind: "approval_decision", decision: "rejected" } })), true);
+});
+
+test("makeClaudeRunner: 개발을 막는 세션은 대화 설정과 프롬프트로 띄우고, 답장 전용이 먼저다", async () => {
+  // 자식이 --settings 값과 프롬프트 첫 글자들을 견줘 종료 코드로 알려 준다
+  const code = `let p="";process.stdin.on("data",d=>p+=d).on("end",()=>{const a=process.argv;const s=a[a.indexOf("--settings")+1];process.exit({"main.json":10,"chat.json":11,"light.json":12}[s]+(p.startsWith(s.slice(0,4).toUpperCase())?0:50))})`;
+  const run = makeClaudeRunner({
+    bin: process.platform === "win32" ? `"${process.execPath}"` : process.execPath,
+    args: ["-e", `eval(Buffer.from('${Buffer.from(code).toString("base64")}','base64').toString())`, "--", "--settings", "main.json"].map((a) =>
+      process.platform === "win32" && a.includes("(") ? `"${a}"` : a),
+    cwd: process.cwd(),
+    timeoutMs: 10_000,
+    template: "MAIN",
+    proxyBase: "http://x/room",
+    childEnv: process.env,
+    resolveModel: async (job) => ({ model: "", effort: "", devLocked: job.lock }),
+    light: { settingsPath: "light.json", template: "LIGH", timeoutMs: 10_000 },
+    chat: { settingsPath: "chat.json", template: "CHAT" },
+  });
+  assert.equal((await run({ roomId: ROOM, seq: 1, from: "", lock: false })).code, 10);
+  assert.equal((await run({ roomId: ROOM, seq: 2, from: "", lock: true })).code, 11);
+  assert.equal((await run({ roomId: ROOM, seq: 3, from: "", lock: true, light: true })).code, 12);
+});
+
+test("대화 모드 프롬프트·설정: 치환이 남지 않고 코드 쓰기를 막되 지침 pull 은 된다", () => {
+  const read = (f) => readFileSync(new URL(f, import.meta.url), "utf8");
+  const p = buildPrompt(`${read("prompt-chat.md")}\n${read("prompt.md")}`, { roomId: ROOM, seq: 9, from: "", sessionId: "sid" }, "http://127.0.0.1:3101/room", "C:\\dev\\claude");
+  assert.doesNotMatch(p, /\{\{/);
+  const { deny } = JSON.parse(read("claude-settings-chat.json")).permissions;
+  for (const rule of ["Edit", "Write", "NotebookEdit", "PowerShell", "Bash(git commit:*)", "Bash(git -C * push *)", "Bash(git -C * checkout *)", "Bash(*claude-deploy.mjs*)"])
+    assert.ok(deny.includes(rule), rule);
+  assert.ok(!deny.some((r) => r.includes("pull")));
 });
