@@ -7,7 +7,7 @@
 | 방 앱 | `glaudebot/we-are-not-a-team` main, `next start -H 127.0.0.1 -p 3100` |
 | 공개 주소 | Tailscale Funnel (`tailscale funnel --bg 3100`) |
 | 디스패처 | `host/dispatcher/server.mjs` (Node 내장만, 127.0.0.1:3101) → Claude Code CLI `claude -p` |
-| 메모 AI | `host/memo-ai/server.mjs` (Node 내장만, 127.0.0.1:3103) → `claude -p`. Tailscale Serve `:8444` (tailnet 안에서만) |
+| 메모 AI | `host/memo-ai/server.mjs` (Node 내장만, 127.0.0.1:3103) → `claude -p` (`/organize`·`/ask`·`/command`) 및 Wake-on-LAN (`/wake`, Claude 미호출). Tailscale Serve `:8444` (tailnet 안에서만) |
 | Agy 깨움 | 디스패처 `/fire {agent:"agy"}` → 워커 `127.0.0.1:3102/wake` (M1-3). 워커 하트비트 5분, 예비 폴링 인박스 10분·옵시디언 1시간 |
 | 자동 시작 | 작업 스케줄러 로그온 트리거 `nwat-room` |
 | 자동 복구 | 작업 스케줄러 `nwat-watchdog` 5분마다 `host/watchdog.ps1` |
@@ -20,4 +20,8 @@
 - 2026-12-22 메모 AI 서버 추가 (포트 3103, Tailscale Serve 8444). not-a-memo 0.3.0 용 (#5052)
 - 2026-12-24 자동 복구 작업 추가, 방 서버를 127.0.0.1 에만 열기, 디스패처 대기열 파일 저장 (#5383)
 - 2026-12-24 디스패처 답장 전용 세션 추가: 작업 중에 온 질문에 `claude -p` 를 하나 더 띄워 답함 (#5523)
+- 2026-12-27 디스패처 메시지 성격별 모드(모델·노력강도 선택, 웹 `/worker` 모드 설정 20초 하트비트 동기화) 추가 (#5996, #6017)
 - 2026-12-29 메모 AI 서버에 리모컨용 `POST /command` 추가 (포트·주소 그대로). not-a-remote 0.4.0 용 (#6672)
+- 2026-12-29 메모 AI 서버에 리모컨 켜기용 `POST /wake` 추가 (같은 공유기 데스크톱 Wake-on-LAN, Claude 미호출) (#6741)
+- 2026-12-30 답장 전용 세션이 코드 작업을 대기열로 돌려보낼 때 방에 한 줄 안내를 자동 게시 (#6914)
+- 2026-12-31 대화 모드 개발 잠금 추가: 사용자 대화 모드에서 파일 수정·git 쓰기를 막고 승인·진행 지시·`개발` 모드일 때만 개발 허용 (#7149, #7190)
