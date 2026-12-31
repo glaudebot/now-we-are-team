@@ -57,11 +57,17 @@ export function formatPrefetch({ guide, context }) {
 /** job → 프롬프트에 붙일 글. 실패해도 던지지 않는다 */
 export function makePrefetcher({ repoDir, roomApiBase, agentKey, fetchFn, git, log = () => {} }) {
   return async (job) => {
+    const attempt = async (label, load) => {
+      try {
+        return await load();
+      } catch (e) {
+        log(`${label} 미리 읽기 실패 #${job.seq}: ${e instanceof Error ? e.message : e}`);
+        return null;
+      }
+    };
     const [guide, context] = await Promise.all([
-      loadGuide(repoDir, { ...(git ? { git } : {}) }).catch((e) => log(`지침 미리 읽기 실패 #${job.seq}: ${e instanceof Error ? e.message : e}`)),
-      loadContext(job, { roomApiBase, agentKey, ...(fetchFn ? { fetchFn } : {}) }).catch((e) =>
-        log(`맥락 미리 읽기 실패 #${job.seq}: ${e instanceof Error ? e.message : e}`),
-      ),
+      attempt("지침", () => loadGuide(repoDir, git ? { git } : {})),
+      attempt("맥락", () => loadContext(job, { roomApiBase, agentKey, ...(fetchFn ? { fetchFn } : {}) })),
     ]);
     return formatPrefetch({ guide, context });
   };
