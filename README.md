@@ -3,7 +3,7 @@
 건희 PC를 We Are Not A Team 방 서버로 쓰는 호스트 저장소예요.
 방 앱 코드(`glaudebot/we-are-not-a-team`)는 그대로 쓰고, 이 저장소에는 PC에서 띄우고 지키는 것만 둬요.
 
-**지금 상태 (12-22)** — 방 서버·디스패처·Agy 워커가 모두 PC에서 돌고, 공개 주소는 `https://nwat.tail40ea22.ts.net` 예요.
+**지금 상태 (12-31)** — 방 서버·디스패처(모드·답장 전용 세션·대화 모드 개발 잠금)·메모 AI(`not-a-memo`·`not-a-remote`)·Agy 워커가 모두 PC에서 돌고, 공개 주소는 `https://nwat.tail40ea22.ts.net` 예요.
 Vercel은 2026-12-21부터 쓰지 않아요 (일시 중지, `VERCEL_API_BASE` 를 넣을 때만 `/vercel` 읽기 프록시가 켜짐).
 
 | 단계 | 내용 | 문서 |
