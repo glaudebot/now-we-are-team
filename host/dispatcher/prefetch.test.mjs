@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { formatPrefetch, loadContext, loadGuide, makePrefetcher } from "./prefetch.mjs";
-import { buildBody, postReply, sumUsage } from "./reply.mjs";
+import { buildBody, postReply, readSessionUsage, sumUsage } from "./reply.mjs";
 import { buildPrompt } from "./server.mjs";
 
 const ROOM = "19841971-052b-4a4b-bd8a-66f8a5a47032";
@@ -34,6 +37,16 @@ test("지침: 원격을 못 받아도 마지막으로 받은 main 의 것을 쓴
   assert.equal(await loadGuide("repo", { git }), "지침 본문");
 });
 
+test("미리 읽기: skipFetch 면 git fetch 없이 받아 둔 지침만 읽는다", async () => {
+  const calls = [];
+  const git = async (_dir, args) => (calls.push(args[0]), "지침");
+  const prefetch = makePrefetcher({ repoDir: "r", roomApiBase: "http://x", agentKey: "k", git, fetchFn: async () => reply(ctx("안녕")) });
+  assert.match(await prefetch(job, { skipFetch: true }), /<claude-agent-guide>/);
+  assert.deepEqual(calls, ["show"]);
+  await prefetch(job);
+  assert.deepEqual(calls, ["show", "fetch", "show"]);
+});
+
 test("미리 읽기: 한쪽이 실패하면 그것만 빼고, 둘 다 실패하면 빈 글", async () => {
   const logs = [];
   const base = { repoDir: "r", roomApiBase: "http://x", agentKey: "k", log: (m) => logs.push(m) };
@@ -63,12 +76,25 @@ test("사용량: 같은 응답은 한 번만 세고, 잘린 줄과 <synthetic> �
   assert.equal(sumUsage(""), null);
 });
 
+test("사용량: 세션 기록을 읽다 오류가 나도 던지지 않는다", () => {
+  const dir = mkdtempSync(join(tmpdir(), "usage-"));
+  const id = "38f7d950-0d49-43aa-8d6a-2c26b5728620";
+  try {
+    mkdirSync(join(dir, "p", `${id}.jsonl`), { recursive: true }); // 파일 자리에 폴더 → 읽기 오류
+    assert.equal(readSessionUsage(id, dir), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("답장 본문: 추가 메시지는 트리거에 달지 않고 사용량도 뺀다", () => {
   const usage = { input: 1 };
   assert.deepEqual(buildBody({ room: ROOM, seq: 9, content: " 안녕\n", meta: { kind: "approval_request" }, usage }), {
     roomId: ROOM, content: "안녕", reply_to_seq: 9, metadata: { usage, kind: "approval_request" },
   });
   assert.deepEqual(buildBody({ room: ROOM, seq: 9, content: "둘", usage, separate: true }), { roomId: ROOM, content: "둘", metadata: {} });
+  assert.equal(buildBody({ room: ROOM, seq: NaN, content: "둘", separate: true }).content, "둘");
+  assert.throws(() => buildBody({ room: ROOM, seq: NaN, content: "하나" }), /--seq/);
   assert.throws(() => buildBody({ room: ROOM, seq: 9, content: " \n" }), /비어/);
   assert.throws(() => buildBody({ room: ROOM, seq: 9, content: "a", meta: [] }), /객체/);
 });

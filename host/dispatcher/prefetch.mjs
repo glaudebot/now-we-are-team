@@ -11,9 +11,9 @@ const MAX_CONTEXT_CHARS = 120_000;
 const runGit = async (repoDir, args, timeout) =>
   (await execFileAsync("git", ["-C", repoDir, ...args], { timeout, windowsHide: true, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 })).stdout;
 
-/** origin/main 의 지침. 작업 트리는 건드리지 않는다. 원격을 못 받으면 마지막으로 받은 것을 쓴다 */
-export async function loadGuide(repoDir, { git = runGit } = {}) {
-  await git(repoDir, ["fetch", "--quiet", "origin", "main"], FETCH_TIMEOUT_MS).catch(() => {});
+/** origin/main 의 지침. 작업 트리는 건드리지 않는다. 원격을 못 받거나 skipFetch 면 마지막으로 받은 것을 쓴다 */
+export async function loadGuide(repoDir, { git = runGit, skipFetch = false } = {}) {
+  if (!skipFetch) await git(repoDir, ["fetch", "--quiet", "origin", "main"], FETCH_TIMEOUT_MS).catch(() => {});
   return (await git(repoDir, ["show", `origin/main:${GUIDE}`], FETCH_TIMEOUT_MS)).trim();
 }
 
@@ -54,9 +54,9 @@ export function formatPrefetch({ guide, context }) {
   ].join("\n");
 }
 
-/** job → 프롬프트에 붙일 글. 실패해도 던지지 않는다 */
+/** job → 프롬프트에 붙일 글. 실패해도 던지지 않는다. skipFetch: 같은 저장소에서 다른 세션이 git 을 쓰는 중일 때 */
 export function makePrefetcher({ repoDir, roomApiBase, agentKey, fetchFn, git, log = () => {} }) {
-  return async (job) => {
+  return async (job, { skipFetch = false } = {}) => {
     const attempt = async (label, load) => {
       try {
         return await load();
@@ -66,7 +66,7 @@ export function makePrefetcher({ repoDir, roomApiBase, agentKey, fetchFn, git, l
       }
     };
     const [guide, context] = await Promise.all([
-      attempt("지침", () => loadGuide(repoDir, git ? { git } : {})),
+      attempt("지침", () => loadGuide(repoDir, { skipFetch, ...(git ? { git } : {}) })),
       attempt("맥락", () => loadContext(job, { roomApiBase, agentKey, ...(fetchFn ? { fetchFn } : {}) })),
     ]);
     return formatPrefetch({ guide, context });

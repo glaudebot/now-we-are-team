@@ -720,7 +720,7 @@ export function makeClaudeRunner({
   resolveModel,
   fetchTrigger,
   runDirectDeploy,
-  prefetch, // (job) → 프롬프트 끝에 붙일 지침·맥락 (prefetch.mjs)
+  prefetch, // (job, { skipFetch }) → 프롬프트 끝에 붙일 지침·맥락 (prefetch.mjs)
   log,
   light, // { settingsPath, template, timeoutMs }: 답장 전용 세션 설정
   chat, // { settingsPath, template }: 개발을 막는 대화 모드 세션 설정 (#7149)
@@ -751,7 +751,7 @@ export function makeClaudeRunner({
     const special = isLight ? light : devLocked ? chat : null; // 답장 전용이 더 좁으니 먼저다
     if (special) runArgs = runArgs.map((a, i) => (runArgs[i - 1] === "--settings" ? special.settingsPath : a));
     const prompt = special ? `${special.template}\n${template}` : template;
-    const prefetched = prefetch ? await prefetch(job) : "";
+    const prefetched = prefetch ? await prefetch(job, { skipFetch: isLight }) : ""; // 답장 전용은 주 세션과 함께 도니 git fetch 를 겹치지 않는다
     return await new Promise((resolveRun) => {
       const win = process.platform === "win32";
       const child = spawn(bin, runArgs, { cwd, env: childEnv, shell: win, windowsHide: true });

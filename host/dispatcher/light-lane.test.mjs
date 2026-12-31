@@ -222,6 +222,7 @@ test("재시작: 끊긴 답장 전용은 대기열 맨 앞에서 다시 한다",
 
 test("makeClaudeRunner: 답장 전용이면 설정·프롬프트를 바꾸고, 세션 ID 를 넘긴다", async () => {
   const code = `let p="";process.stdin.on("data",d=>p+=d).on("end",()=>{const a=process.argv;const id=a[a.indexOf("--session-id")+1];const s=a[a.indexOf("--settings")+1];process.exit(p.includes(id)&&s===(p.includes("LIGHT")?"light.json":"main.json")?(p.includes("LIGHT")?10:11):1)})`;
+  const skips = [];
   const run = makeClaudeRunner({
     bin: "node",
     // Windows 는 shell:true 라 따옴표가 깨지지 않게 base64 로 넘긴다
@@ -234,9 +235,11 @@ test("makeClaudeRunner: 답장 전용이면 설정·프롬프트를 바꾸고, �
     proxyBase: "x",
     childEnv: process.env,
     light: { settingsPath: "light.json", template: "LIGHT", timeoutMs: 10_000 },
+    prefetch: async (_job, { skipFetch }) => (skips.push(skipFetch), ""),
   });
   assert.equal((await run({ roomId: ROOM, seq: 1, from: "" })).code, 11);
   assert.equal((await run({ roomId: ROOM, seq: 2, from: "", light: true })).code, 10);
+  assert.deepEqual(skips, [false, true]); // 답장 전용만 git fetch 를 건너뛴다
 });
 
 test("답장 전용 제한 시간: 빌드·교체 여유 2분을 더해도 반영 확인 대기 5분을 넘지 않는다", () => {

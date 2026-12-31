@@ -37,11 +37,16 @@ export function sumUsage(jsonl) {
   return { ...total, model: top.replace(/[^a-z0-9.-]/g, "") };
 }
 
+/** 세션 사용량. 못 읽어도 답장은 올라가야 하니 던지지 않고 null */
 export function readSessionUsage(sessionId, projectsDir = join(homedir(), ".claude", "projects")) {
   if (!/^[0-9a-f-]{36}$/i.test(sessionId ?? "") || !existsSync(projectsDir)) return null;
-  for (const dir of readdirSync(projectsDir)) {
-    const file = join(projectsDir, dir, `${sessionId}.jsonl`);
-    if (existsSync(file)) return sumUsage(readFileSync(file, "utf8"));
+  try {
+    for (const dir of readdirSync(projectsDir)) {
+      const file = join(projectsDir, dir, `${sessionId}.jsonl`);
+      if (existsSync(file)) return sumUsage(readFileSync(file, "utf8"));
+    }
+  } catch (e) {
+    console.error(`사용량을 못 읽어 빼고 올려요: ${e instanceof Error ? e.message : e}`);
   }
   return null;
 }
@@ -49,7 +54,8 @@ export function readSessionUsage(sessionId, projectsDir = join(homedir(), ".clau
 export function buildBody({ room, seq, content, meta = {}, usage = null, separate = false }) {
   const text = content.replace(/^\uFEFF/, "").trim();
   if (!text) throw new Error("본문이 비어 있어요 (stdin).");
-  if (!room || !Number.isSafeInteger(seq) || seq <= 0) throw new Error("--room 과 --seq 가 필요해요.");
+  if (!room) throw new Error("--room 이 필요해요.");
+  if (!separate && (!Number.isSafeInteger(seq) || seq <= 0)) throw new Error("--seq 가 필요해요.");
   if (!meta || typeof meta !== "object" || Array.isArray(meta)) throw new Error("--meta 는 JSON 객체여야 해요.");
   return {
     roomId: room,
