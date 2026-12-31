@@ -12,7 +12,14 @@ PC 실행 규칙:
   obsidian-client.mjs 는 `--base-url {{ROOM_API}}` 를 붙인다 (`NODE_USE_ENV_PROXY=1` 은 필요 없다).
 - 작업 전에 대상 저장소를 `git -C "{{WORKDIR}}/<저장소>" fetch origin` 하고 최신 main 에서 `claude/<주제>` 브랜치를 새로 만든다. 없는 저장소는 클론하지 말고 건희에게 알린다.
 - 스크래치패드(`$SCRATCH`)는 시스템 임시 폴더 아래 새 폴더(`/tmp` 또는 `$TEMP`)를 만들어 `reply.md`·`body.json`·`usage.json`을 둔다. `{{WORKDIR}}` 루트에 임시 파일을 남기지 않고, 다른 저장소 작업 트리(Agy 폴더 등)도 건드리지 않는다.
-- `usage.json`을 만들 때 세션 JSONL은 최근 파일(`ls -t`) 대신 `f=$(ls ~/.claude/projects/*/{{SESSION_ID}}.jsonl)` 로 고른다 (다른 세션이 함께 돌 수 있다).
+- 답장은 `CLAUDE_AGENT.md` 3번의 `usage.json`·`jq`·`curl` 대신 아래 명령 하나로 올린다 (사용량·재시도 포함). `올림: #번호` 가 나오면 끝이다.
+  ```bash
+  node "{{REPLY_SCRIPT}}" --base {{ROOM_API}} --room {{ROOM_ID}} --seq {{SEQ}} --session {{SESSION_ID}} <<'REPLY_END'
+  (답장 본문)
+  REPLY_END
+  ```
+  - `kind`·`attachments`·`deploy_card` 같은 metadata 가 있으면 JSON 객체 파일로 만들어 `--meta <파일>` 을 붙인다.
+  - 카드를 하나 더 따로 올릴 때만 `--separate` 를 붙인다 (트리거에 답장으로 달지 않는다).
 
 <routine-fire-payload>
 {{PAYLOAD}}
