@@ -32,7 +32,7 @@ test("parseModes: 잘못된 모델·노력강도·빠진 모드·없는 방 모�
 test("isGoOrder: 실제 방 메시지로 진행 지시와 질문을 가른다", () => {
   for (const t of ["고고", "모드 고고", "2번 가자", "미해결건 지금 개발하자", "서명키 백업 완료, 캘린더 고고", "영상까지 네온 하이로 바꾸고 1차 진행하자", "@claude 이것도 고쳐줘", "다 반영해줘", "2 진행", "응 진행", "이대로 개발", "1, 3번 진행!", "진행해도 돼", "글자 크게 해줘", "버튼 없애줘"])
     assert.equal(isGoOrder(user(t)), true, t);
-  for (const t of ["이제 남은일은 없지?", "agy모드도 정해줘", "너 동영상도 만들 수 있니?", "할일에 우유 추가해줘", "이거 진행해줘?", "메이플이긴해", "우리만드려고한 모드 아웃라인 말해줘", "", "진행 상황 알려줘", "아직 개발은 하지 말고 방법만 설명해줘", "거기서 개발을하면 어떡해", "명시적인 진행 요청이 있을 때만 진행하면 좋을 것 같은데", "이거 고칠 수 있어?"])
+  for (const t of ["이제 남은일은 없지?", "agy모드도 정해줘", "너 동영상도 만들 수 있니?", "할일에 우유 추가해줘", "이거 진행해줘?", "메이플이긴해", "우리만드려고한 모드 아웃라인 말해줘", "", "진행 상황 알려줘", "아직 개발은 하지 말고 방법만 설명해줘", "거기서 개발을하면 어떡해", "명시적인 진행 요청이 있을 때만 진행하면 좋을 것 같은데", "이거 고칠 수 있어?", "나중에 진행하면 돼"])
     assert.equal(isGoOrder(user(t)), false, t);
   assert.equal(isGoOrder({ sender_type: "pickle", content: "@claude 이어서 작업해줘." }), true);
   assert.equal(isGoOrder({ sender_type: "pickle", content: `검증 결과예요. ${"가".repeat(80)} 고쳐줘` }), false);
@@ -126,6 +126,13 @@ test("makeMeetingChecker: 앞선 최근 사용자 메시지만 본다. 오류는
 test("buildClaudeArgs: --effort 를 붙인다", () => {
   assert.deepEqual(buildClaudeArgs(["-p"], "m", "high"), ["-p", "--model", "m", "--effort", "high"]);
   assert.deepEqual(buildClaudeArgs(["-p"], "", ""), ["-p"]);
+});
+
+test("isGoOrder: 긴 숫자·공백이 이어져도 바로 끝난다 (리뷰 #7180)", () => {
+  const started = performance.now();
+  for (const t of ["1".repeat(5000), "1   ".repeat(2000), "1" + " ".repeat(5000)]) assert.equal(isGoOrder(user(`${t}가`)), false);
+  assert.ok(performance.now() - started < 1000);
+  for (const t of ["2번진행", "1, 3 번으로 진행", "12 진행"]) assert.equal(isGoOrder(user(t)), true, t);
 });
 
 test("isDevLocked: 사용자 메시지로 시작한 대화 모드와 못 읽은 트리거만 막는다 (#7149)", () => {
