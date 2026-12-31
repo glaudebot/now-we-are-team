@@ -717,6 +717,7 @@ export function makeClaudeRunner({
   runDirectDeploy,
   log,
   light, // { settingsPath, template, timeoutMs }: 답장 전용 세션 설정
+  chat, // { settingsPath, template }: 개발을 막는 대화 모드 세션 설정 (#7149)
 }) {
   return async (job) => {
     job.sessionId = randomUUID(); // 두 세션이 함께 돌아도 각자 자기 기록으로 사용량을 센다
@@ -731,16 +732,19 @@ export function makeClaudeRunner({
       }
     }
     let runArgs = args;
+    let devLocked = false;
     if (resolveModel) {
-      const { model, effort, name, reason } = await resolveModel(job, prefetchedTrigger);
+      const { model, effort, name, reason, ...rest } = await resolveModel(job, prefetchedTrigger);
       runArgs = buildClaudeArgs(args, model, effort);
+      devLocked = Boolean(rest.devLocked && chat);
       const why = { agy_review: " (Agy 코드리뷰)", room: " (방 지정)", chosen: " (직접 고름)" }[reason] ?? "";
-      log?.(`실행 #${job.seq} ${name ? `모드 ${name}, ` : ""}모델 ${model || "CLI 기본"}${effort ? `, 노력강도 ${effort}` : ""}${why}`);
+      log?.(`실행 #${job.seq} ${name ? `모드 ${name}, ` : ""}모델 ${model || "CLI 기본"}${effort ? `, 노력강도 ${effort}` : ""}${why}${devLocked ? " (개발 잠금)" : ""}`);
     }
     runArgs = [...runArgs, "--session-id", job.sessionId];
     const isLight = Boolean(job.light && light);
-    if (isLight) runArgs = runArgs.map((a, i) => (runArgs[i - 1] === "--settings" ? light.settingsPath : a));
-    const prompt = isLight ? `${light.template}\n${template}` : template;
+    const special = isLight ? light : devLocked ? chat : null; // 답장 전용이 더 좁으니 먼저다
+    if (special) runArgs = runArgs.map((a, i) => (runArgs[i - 1] === "--settings" ? special.settingsPath : a));
+    const prompt = special ? `${special.template}\n${template}` : template;
     return await new Promise((resolveRun) => {
       const win = process.platform === "win32";
       const child = spawn(bin, runArgs, { cwd, env: childEnv, shell: win, windowsHide: true });
@@ -968,6 +972,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         settingsPath: join(HERE, "claude-settings-light.json"),
         template: readFileSync(join(HERE, "prompt-light.md"), "utf8"),
         timeoutMs: LIGHT_TIMEOUT_MS,
+      },
+      chat: {
+        settingsPath: join(HERE, "claude-settings-chat.json"),
+        template: readFileSync(join(HERE, "prompt-chat.md"), "utf8"),
       },
     }),
     canRunLight: lightEnabled ? async (job) => isLightCandidate(await fetchTrigger(job)) : undefined,

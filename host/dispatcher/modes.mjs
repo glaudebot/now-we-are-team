@@ -90,10 +90,15 @@ const GO_RE = new RegExp(
   [
     "고고|ㄱㄱ",
     "(?:진행|시작|개발|구현|작업|수정|반영|추가)\\s*(?:하자|해\\s*줘|해\\s*주세요|해라|하세요|해\\s*[.!~]*$)",
-    "(?:만들어|고쳐|바꿔)\\s*(?:줘|주세요)|만들자|고치자|바꾸자",
+    "(?:적용|변경|삭제|개선|교체)\\s*해\\s*(?:줘|주세요)|게\\s*해\\s*(?:줘|주세요)",
+    "(?:진행|시작|개발|구현|작업|수정|반영)\\s*(?:부탁|해\\s*봐|해도\\s*(?:돼|좋아)|하면\\s*돼)",
+    "(?:만들어|고쳐|바꿔|넣어|빼|지워|없애|옮겨|줄여|늘려|맞춰)\\s*(?:줘|주세요|봐)|만들자|고치자|바꾸자",
     "(?:\\d+\\s*번|이걸로|그걸로|이대로|그대로|순서대로)(?:으로)?\\s*가자",
   ].join("|"),
 );
+/** "2 진행", "응 진행", "이대로 개발"처럼 그 말뿐인 짧은 지시 (#7149) */
+const SHORT_GO_RE =
+  /^(?:(?:응|네|넵|예|그래|좋아|오케이|ok|ㅇㅋ)[\s,.!~]*)?(?:(?:\d+\s*번?|이걸로|그걸로|이대로|그대로|전부|모두|다)(?:으로|로|은|만|도)?[\s,]*)*(?:진행|시작|개발|구현|승인)\s*[.!~]*$/i;
 const SCHEDULE_RE = /일정|할\s*일/;
 /** 사람이 쓴 짧은 지시만 본다. 다른 에이전트의 긴 보고에는 같은 말이 섞여 있어 길이로 거른다 */
 const AGENT_ORDER_MAX_CHARS = 80;
@@ -104,7 +109,7 @@ export function isGoOrder(message) {
   if (!text || /[?？]\s*$/.test(text)) return false;
   if (message.sender_type !== "user" && text.length > AGENT_ORDER_MAX_CHARS) return false;
   if (SCHEDULE_RE.test(text) && !/고고|ㄱㄱ|개발|구현/.test(text)) return false; // "할 일 추가해줘"는 가벼운 일
-  return GO_RE.test(text);
+  return GO_RE.test(text) || SHORT_GO_RE.test(text);
 }
 
 /**
@@ -120,6 +125,12 @@ export function pickMode(message, { isReview, inMeeting = false }) {
   if (meta.kind) return "chat";
   return isGoOrder(message) ? "dev" : "chat";
 }
+
+/**
+ * 개발을 막을 세션인지 (#7149): 사용자 메시지로 시작한 대화 모드. 트리거를 못 읽었으면 막는 쪽으로 본다.
+ * 다른 에이전트가 부른 대화 모드(리뷰 승인 뒤 카드 올리기 등)는 이미 승인된 흐름이라 막지 않는다.
+ */
+export const isDevLocked = (mode, message) => mode === "chat" && (!message || message.sender_type === "user");
 
 /** 트리거 앞의 가장 최근 사용자 메시지가 "회의:" 인지 방 API 로 확인한다. 실패하면 false */
 export function makeMeetingChecker({ roomApiBase, agentKey, fetchFn = fetch, timeoutMs = 3_000 }) {
@@ -141,15 +152,15 @@ export function makeMeetingChecker({ roomApiBase, agentKey, fetchFn = fetch, tim
   };
 }
 
-/** getConfig: 지금 쓰는 표 (createModeStore). 작업의 모드를 정해 {mode, name, model, effort, reason} 을 돌려준다. 모델을 비운 모드는 defaultModel 을 쓴다 */
+/** getConfig: 지금 쓰는 표 (createModeStore). 작업의 모드를 정해 {mode, name, model, effort, reason, devLocked} 을 돌려준다. 모델을 비운 모드는 defaultModel 을 쓴다 */
 export function makeModeResolver({ getConfig, defaultModel, fetchTrigger, checkMeeting, isReview, log }) {
   return async (job, prefetchedTrigger) => {
     const config = getConfig(); // 작업 중에 설정이 바뀌어도 시작할 때 값을 쓴다
+    const msg = prefetchedTrigger ?? (await fetchTrigger(job));
     const result = (id, reason) => {
       const m = config.modes[id];
-      return { mode: id, name: m.name, model: m.model || defaultModel, effort: m.effort, reason };
+      return { mode: id, name: m.name, model: m.model || defaultModel, effort: m.effort, reason, devLocked: isDevLocked(id, msg) };
     };
-    const msg = prefetchedTrigger ?? (await fetchTrigger(job));
     const chosen = chosenMode(msg, config);
     if (chosen) return result(chosen, "chosen");
     const roomMode = config.rooms[job.roomId.toLowerCase()];
