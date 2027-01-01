@@ -438,14 +438,15 @@ export function createVoice({ run, call = callRoom, now = Date.now }) {
     if (kind === "event" && before.repeat !== "NONE") notes.push(`반복 일정 전체가 ${patch ? "바뀌어요" : "지워져요"}.`);
     if (patch?.skipDate) notes.push(`${dateText(patch.skipDate, today)} 한 번만 건너뛰어요.`);
     if (kind === "alarm") notes.push(before.enabled ? "실행하기 전까지는 그대로 울려요." : "실행하기 전까지는 울리지 않아요.");
-    const was = describe(kind, before, today);
-    const will = a.op === "update" ? describe(kind, after, today) : null;
+    // 요청함은 한 칸에 2000자까지 받는다. 폰에서 온 할 일 제목은 더 길 수 있다.
+    const was = describe(kind, before, today).slice(0, 500);
+    const will = a.op === "update" ? describe(kind, after, today).slice(0, 500) : null;
     const note = notes.join("\n");
     const { request, replaced } = await call("POST", "request", {
       body: { id, kind, op: a.op, itemId: item.id, revision: item.revision, patch, before: was, after: will, note },
     });
     if (request.status !== "pending") return say("이미 처리한 요청이에요.");
-    const name = kind === "alarm" ? before.label || timeText(before.time) : before.title;
+    const name = kind === "alarm" ? before.label || timeText(before.time) : before.title.slice(0, 100);
     return say([
       `${name} ${NAMES[kind]} ${OPS[a.op]} 요청을 보냈어요.`,
       will ? `전: ${was}\n후: ${will}` : was,
