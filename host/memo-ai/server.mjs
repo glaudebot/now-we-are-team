@@ -7,6 +7,8 @@
 //                  → {steps:[{type, value?}], reason}. launch·folder·button 의 value 는 그 목록의 번호 (1부터)
 //   POST /wake     {pc: Tailscale 이름}              → {ok}. 매직 패킷만 보내고 Claude 는 부르지 않는다
 //   POST /transcribe {audio: base64 WAV}         → {text}. 말이 없으면 빈 글자. Groq 로 보내고 Claude 는 부르지 않는다
+//   POST /voice    {id, text}                       → {status, message, token}. 일정·할 일·알람을 방 앱에서 추가·조회한다 (voice.mjs)
+//   POST /voice/act {token}                         → {status, message, token}. 추가 취소, 수정·삭제 실행
 //   GET  /health   → {ok}
 //
 // 메모·질문·시킨 말·녹음·답은 메모리에서만 다루고 DB·파일·로그에 쓰지 않는다. 로그에는 경로·결과·걸린 시간만 남긴다.
@@ -18,6 +20,7 @@ import { ASK, ORGANIZE, runClaude, toAnswer, toOrganized } from "./claude.mjs";
 import { COMMAND, parseCommand, toCommand } from "./command.mjs";
 import { HttpError, parseInput, readJson, tailscaleOwner } from "./request.mjs";
 import { parseAudio, toTranscript, transcribe } from "./transcribe.mjs";
+import { createVoice, parseVoice } from "./voice.mjs";
 import { parseWake, sendWake } from "./wake.mjs";
 
 export const PORT = 3103;
@@ -27,12 +30,15 @@ const ROUTES = {
   "/ask": { perHour: 20, task: ASK, parse: (body) => parseInput("/ask", body), finish: (v, input) => toAnswer(v, input.memos.length) },
   "/command": { perHour: 60, task: COMMAND, parse: parseCommand, finish: toCommand },
   "/transcribe": { perHour: 60, parse: parseAudio, finish: toTranscript },
+  "/voice": { perHour: 60, parse: parseVoice, finish: (v) => v },
 };
 export const PER_HOUR = Object.fromEntries(Object.entries(ROUTES).map(([path, r]) => [path, r.perHour]));
 
-export function createMemoAi({ getOwner = tailscaleOwner, run = runClaude, listen = transcribe, wake = sendWake, log = () => {}, now = Date.now } = {}) {
+export function createMemoAi({ getOwner = tailscaleOwner, run = runClaude, listen = transcribe, wake = sendWake, callRoom, log = () => {}, now = Date.now } = {}) {
   let owner = null;
   let running = 0;
+  const voice = createVoice({ run, call: callRoom, now });
+  const direct = { "/transcribe": listen, "/voice": voice.ask };
   const recent = Object.fromEntries(Object.keys(ROUTES).map((path) => [path, []]));
 
   /** Tailscale Serve 가 붙이는 계정 헤더를 본다 (밖에서 넣은 값은 Serve 가 지운다). 주인을 모르면 막는다. */
@@ -70,6 +76,10 @@ export function createMemoAi({ getOwner = tailscaleOwner, run = runClaude, liste
       }
       return { ok: true };
     }
+    if (req.method === "POST" && path === "/voice/act") {
+      await checkUser(req);
+      return await voice.act((await readJson(req))?.token);
+    }
     if (req.method !== "POST" || !Object.hasOwn(ROUTES, path)) throw new HttpError(404, "not_found");
     const route = ROUTES[path];
     await checkUser(req);
@@ -80,7 +90,7 @@ export function createMemoAi({ getOwner = tailscaleOwner, run = runClaude, liste
     const gone = new AbortController();
     res.on("close", () => gone.abort());
     try {
-      const result = route.finish(await (route.task ? run(route.task, input, gone.signal) : listen(input, gone.signal)), input);
+      const result = route.finish(await (route.task ? run(route.task, input, gone.signal) : direct[path](input, gone.signal)), input);
       if (!result) throw new Error("no usable value");
       return result;
     } finally {
@@ -102,7 +112,7 @@ export function createMemoAi({ getOwner = tailscaleOwner, run = runClaude, liste
       body = { error: e instanceof HttpError ? e.message : "ai_failed" };
     }
     if (path !== "/health") {
-      const known = path === "/wake" || Object.hasOwn(ROUTES, path) ? path : "(모르는 경로)";
+      const known = ["/wake", "/voice/act"].includes(path) || Object.hasOwn(ROUTES, path) ? path : "(모르는 경로)";
       log(`${known} ${status}${why} ${now() - started}ms`);
     }
     if (res.destroyed) return;
