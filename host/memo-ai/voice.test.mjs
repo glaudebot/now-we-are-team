@@ -23,7 +23,8 @@ function setup({ answers, events = [], todos = [], alarms = [], devices = [{}], 
     if (method !== "GET") {
       if (room.fail) throw room.fail;
       calls.push({ method, kind, id, body });
-      const item = { id: body?.id, data: { days: [], date: TODAY, enabled: true, ...body }, deletedAt: null };
+      const item = { id: body?.id, data: { days: [], date: TODAY, enabled: true, ...body }, revision: 1, deletedAt: null };
+      if (method === "POST") (kind === "todo" ? todos : alarms).push({ ...item });
       return { [kind]: item };
     }
     if (kind === "event") return id ? { event: { ...events.find((e) => e.eventId === id).original, revision: room.revision, deletedAt: null } } : { occurrences: events, query };
@@ -57,6 +58,9 @@ test("추가할 내용: 빠진 것은 안내하고 이상한 값은 버린다", 
   const event = (more) => toAdd(read("add", "event", { title: "회의", date: "2027-01-02", ...more }));
   assert.deepEqual(event({ time: "15:00" }), { title: "회의", start: "2027-01-02", end: "2027-01-02", startTime: "15:00", endTime: null, repeat: "NONE" });
   for (const bad of [{ date: "2027-02-30" }, { time: "25:00" }, { endDate: "2027-01-01" }, { endTime: "15:00" }, { days: [7] }]) assert.equal(event(bad), null);
+  assert.match(event({ time: "15:00", endTime: "14:00" }), /시작보다 빨라요/);
+  assert.equal(event({ time: "22:00", endDate: "2027-01-03", endTime: "01:00" }).endTime, "01:00");
+  assert.match(toAdd(read("add", "todo", { title: "우유", repeat: "WEEKLY" })), /반복할 수 없어요/);
   assert.equal(typeof event({ date: "" }), "string");
   assert.equal(typeof toAdd(read("add", "todo", { title: "우유", time: "15:00" })), "string");
   assert.equal(typeof toAdd(read("add", "alarm")), "string");
@@ -157,6 +161,39 @@ test("반복 일정의 날짜는 첫 날짜를 옮긴 만큼 옮긴다", async (
   assert.match(a.message, /반복 일정 전체/);
   await s.voice.act(a.token);
   assert.deepEqual(s.calls[0].body, { start: "2026-12-08", end: "2026-12-08" });
+});
+
+test("이미 시작한 반복은 원래 회차가 남는 날짜 옮기기를 하지 않는다", async () => {
+  const move = async (repeat, date, start) => {
+    const value = { ...MEETING, repeat };
+    const s = setup({ answers: [read("change", "event"), pick("update", 1, { date })], events: [occurrence(value, { original: { ...value, start, end: start } })] });
+    return (await ask(s)).status;
+  };
+  assert.equal(await move("DAILY", "2027-01-05", "2026-12-07"), "info");
+  assert.equal(await move("WEEKLY", "2027-01-11", "2026-12-07"), "info");
+  assert.equal(await move("WEEKLY", "2027-01-10", "2026-12-07"), "confirm");
+  // 아직 시작하지 않았으면 첫 날짜를 옮기는 것이라 괜찮다.
+  assert.equal(await move("DAILY", "2027-01-05", "2027-01-04"), "confirm");
+  assert.equal(await move("WEEKLY", "2027-01-11", "2027-01-04"), "confirm");
+});
+
+test("고르는 사이 일정이 바뀌었으면 확인도 묻지 않는다", async () => {
+  const s = setup({ answers: [read("change", "event"), pick("delete", 1)], events: [occurrence(MEETING, { original: { ...MEETING, start: "2027-01-06", end: "2027-01-06" } })] });
+  const a = await ask(s);
+  assert.match(a.message, /그 사이/);
+  assert.equal(a.token, null);
+});
+
+test("추가 취소: 그 사이 고쳤으면 지우지 않고, 이미 지웠으면 취소된 것으로 본다", async () => {
+  const todos = [];
+  const s = setup({ answers: [read("add", "todo", { title: "우유" }), read("add", "todo", { title: "빵" })], todos });
+  const a = await ask(s);
+  todos[0].revision = 2;
+  assert.match((await s.voice.act(a.token)).message, /그 사이/);
+  const b = await ask(s, "말", "request-2");
+  todos.pop();
+  assert.match((await s.voice.act(b.token)).message, /취소했어요/);
+  assert.ok(s.calls.every((c) => c.method === "POST"));
 });
 
 test("모르는 답이나 없는 번호면 아무것도 하지 않는다", async () => {

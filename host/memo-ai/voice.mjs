@@ -19,6 +19,7 @@ const MAX_LINES = 10;
 const LOOK_BACK = 30;
 const LOOK_AHEAD = 89; // 방 앱이 한 번에 120일까지만 준다
 const SOON_MS = 30 * 60_000;
+const END_TOO_EARLY = "끝나는 시각이 시작보다 빨라요. 다시 말해 주세요.";
 
 const str = { type: "string" };
 const schema = (properties) =>
@@ -147,10 +148,15 @@ export function toAdd(a) {
     return { time: a.time, label: title.slice(0, 100), ...(a.days.length ? { days: [...new Set(a.days)] } : a.date ? { date: a.date } : {}) };
   }
   if (!title) return "무엇을 넣을지 함께 말해 주세요.";
-  if (a.kind === "todo") return a.time ? "할 일에는 시각을 넣을 수 없어요. 일정이나 알람으로 말해 주세요." : { title, due: a.date || null };
+  if (a.kind === "todo") {
+    if (a.time) return "할 일에는 시각을 넣을 수 없어요. 일정이나 알람으로 말해 주세요.";
+    if (a.repeat && a.repeat !== "NONE") return "할 일은 반복할 수 없어요. 일정으로 말해 주세요.";
+    return { title, due: a.date || null };
+  }
   if (!a.date) return "날짜를 함께 말해 주세요.";
   if (a.endDate && a.endDate < a.date) return null;
   if (a.endTime && !a.time) return null;
+  if ((a.endDate || a.date) === a.date && a.endTime && a.endTime < a.time) return END_TOO_EARLY;
   return {
     title,
     start: a.date,
@@ -251,7 +257,7 @@ function fillPatch(kind, a, { value, due }, patch) {
   }
   const after = { ...value, ...patch };
   if (after.endTime && !after.startTime) return "시작 시각도 함께 말해 주세요.";
-  if (after.start === after.end && after.endTime && after.endTime < after.startTime) return "끝나는 시각이 시작보다 빨라요. 다시 말해 주세요.";
+  if (after.start === after.end && after.endTime && after.endTime < after.startTime) return END_TOO_EARLY;
   return undefined;
 }
 
@@ -329,6 +335,7 @@ export function createVoice({ run, call = callRoom, now = Date.now }) {
     return token;
   }
 
+  const changedMeanwhile = (kind) => `그 사이 ${NAMES[kind]}이 바뀌었어요. 다시 말해 주세요.`;
   const say = (message) => ({ status: "info", message, token: null });
 
   async function add(id, a, today) {
@@ -338,11 +345,15 @@ export function createVoice({ run, call = callRoom, now = Date.now }) {
     const { kind } = a;
     const itemId = `voice-${id}`;
     const made = await call("POST", kind, { body: { id: itemId, ...body } });
-    if ((made.event ?? made.todo ?? made.alarm).deletedAt !== null) return say("이미 취소한 요청이에요.");
+    const saved = made.event ?? made.todo ?? made.alarm;
+    if (saved.deletedAt !== null) return say("이미 취소한 요청이에요.");
     const value = kind === "alarm" ? made.alarm.data : body;
     const notes = kind === "alarm" ? await alarmNotes(itemId) : "";
     const token = ticket(async () => {
-      await call("DELETE", kind, { id: itemId });
+      // 이미 지워졌으면(null) 취소된 것과 같다.
+      const revision = await revisionOf(kind, itemId);
+      if (revision !== null && revision !== saved.revision) throw new Refused(changedMeanwhile(kind));
+      if (revision !== null) await call("DELETE", kind, { id: itemId });
       return `${NAMES[kind]} 추가를 취소했어요.\n${describe(kind, value, today)}`;
     });
     return { status: "added", message: `${kind === "alarm" ? "알람을 맞췄어요" : `${NAMES[kind]}에 넣었어요`}.\n${describe(kind, value, today)}${notes}`, token };
@@ -400,16 +411,24 @@ export function createVoice({ run, call = callRoom, now = Date.now }) {
     // 일정 목록에는 revision 이 없어서 원본을 읽는다. 반복 일정의 날짜는 첫 날짜를 옮긴 만큼 함께 옮긴다.
     if (kind === "event") {
       const { event } = await call("GET", kind, { id: item.id });
+      // 목록을 읽은 뒤 Claude 가 고르는 사이에 바뀌었을 수 있다. 반복 일정의 날짜는 회차마다 달라 비교하지 않는다.
+      const same = ["title", "startTime", "endTime", "repeat", ...(before.repeat === "NONE" ? ["start", "end"] : [])];
+      if (event.deletedAt !== null || same.some((key) => event[key] !== before[key])) return say(changedMeanwhile(kind));
       item.revision = event.revision;
       if (patch?.start && before.repeat !== "NONE") {
-        patch.start = addDays(event.start, diffDays(before.start, patch.start));
+        const moved = diffDays(before.start, patch.start);
+        // 이미 시작한 반복은 첫 날짜를 옮겨도 매일이거나 7일 이상이면 원래 회차가 그대로 남는다.
+        if (moved && event.start !== before.start && (before.repeat === "DAILY" || Math.abs(moved) >= 7)) {
+          return say("이미 시작한 반복 일정을 이렇게 옮기는 것은 캘린더 앱에서 해 주세요.");
+        }
+        patch.start = addDays(event.start, moved);
         patch.end = addDays(patch.start, diffDays(after.start, after.end));
       }
     }
     const all = kind === "event" && before.repeat !== "NONE" ? `반복 일정 전체가 ${patch ? "바뀌어요" : "지워져요"}.\n` : "";
     const skipped = patch?.skipDate ? `\n${dateText(patch.skipDate, today)} 한 번만 건너뛰어요.` : "";
     const token = ticket(async () => {
-      if ((await revisionOf(kind, item.id)) !== item.revision) throw new Refused(`그 사이 ${NAMES[kind]}이 바뀌었어요. 다시 말해 주세요.`);
+      if ((await revisionOf(kind, item.id)) !== item.revision) throw new Refused(changedMeanwhile(kind));
       await call(patch ? "PATCH" : "DELETE", kind, { id: item.id, body: patch ?? undefined });
       if (!patch) return `지웠어요.\n${describe(kind, before, today)}`;
       const notes = kind === "alarm" && after.enabled && !skipped ? await alarmNotes(item.id) : "";
