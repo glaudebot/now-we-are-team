@@ -7,6 +7,26 @@ import { join } from "node:path";
 
 export const TIMEOUT_MS = 120_000;
 const MAX_OUTPUT = 200_000;
+const MAX_ERR = 16_000;
+
+const QUOTA_PATTERNS = [
+  /\b(?:RESOURCE_EXHAUSTED|rate_limit_exceeded|rate_limit_error|quota_exceeded|insufficient_quota|usage_limit_reached)\b/i,
+  /hit your [a-z0-9][a-z0-9 -]{0,30}limit\b|usage limit reached/i,
+  /\btoo many requests\b|\bAPI Error:\s*429\b|\b(?:http|status(?:\s+code)?|code|error|err)\s*[:=]?\s*429\b/i,
+  /\bquota\b[^\n]{0,40}\b(?:exceeded|exhausted|reached|depleted|limit|0%)\b|\b(?:exceeded|exhausted|reached|out of)\b[^\n]{0,30}\bquota\b/i,
+  /사용량\s*한도|할당량\s*(?:초과|한도|소진)/,
+];
+
+/** CLI 출력 끝부분이 사용량·한도 초과 오류인지 판정한다 (원문은 오류·로그에 남기지 않는다). */
+export function isQuotaText(text) {
+  if (typeof text !== "string" || !text) return false;
+  const tail = text.slice(-2000);
+  return QUOTA_PATTERNS.some((re) => re.test(tail));
+}
+
+export function quotaError(message) {
+  return Object.assign(new Error(message), { quota: true });
+}
 
 const str = { type: "string" };
 const schema = (properties) =>
@@ -95,20 +115,32 @@ export function runClaude(task, input, signal, { bin = claudeBin(), spawnFn = sp
       windowsHide: true,
       timeout: TIMEOUT_MS,
       signal,
-      stdio: ["pipe", "pipe", "ignore"],
+      stdio: ["pipe", "pipe", "pipe"],
     });
     let out = "";
+    let errOut = "";
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
       if (out.length < MAX_OUTPUT) out += chunk;
     });
+    child.stderr?.setEncoding?.("utf8");
+    child.stderr?.on?.("data", (chunk) => {
+      if (errOut.length < MAX_ERR) errOut += chunk;
+    });
     child.on("error", (e) => reject(new Error(e.name === "AbortError" ? "aborted" : "claude spawn failed")));
     child.stdin.on("error", () => {});
     child.on("close", (code) => {
-      if (code !== 0) return reject(new Error(`claude exit ${code ?? "timeout"}`));
+      if (code !== 0) {
+        if (isQuotaText(errOut) || isQuotaText(out)) return reject(quotaError("claude quota"));
+        return reject(new Error(`claude exit ${code ?? "timeout"}`));
+      }
       try {
         const result = JSON.parse(out);
-        if (result.is_error) return reject(new Error("claude returned an error"));
+        if (result.is_error) {
+          const raw = typeof result.result === "string" ? result.result : typeof result.error === "string" ? result.error : "";
+          if (isQuotaText(raw) || isQuotaText(errOut)) return reject(quotaError("claude quota"));
+          return reject(new Error("claude returned an error"));
+        }
         resolve(result.structured_output);
       } catch {
         reject(new Error("claude output is not JSON"));

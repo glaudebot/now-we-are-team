@@ -1,21 +1,23 @@
-// 폰 앱(not-a-memo, not-a-remote, not-a-voice)용 AI 서버. 폰 → Tailscale Serve(:8444, tailnet 안에서만) → 127.0.0.1:3103 → claude -p
+// 폰 앱(not-a-memo, not-a-remote, not-a-voice)용 AI 서버. 폰 → Tailscale Serve(:8444, tailnet 안에서만) → 127.0.0.1:3103 → Claude·Agy CLI
 // 의존성 없음 (Node 내장만). 실행: node host/memo-ai/server.mjs  (start.ps1 이 띄운다)
 //
 //   POST /organize {title, body}                     → {title, summary, tags}
 //   POST /ask      {question, memos:[{title, body}]} → {answer, sources:[메모 번호, 1부터]}
 //   POST /command  {text, volume, muted, apps:[이름], folders:[이름], buttons:[이름]}
 //                  → {steps:[{type, value?}], reason}. launch·folder·button 의 value 는 그 목록의 번호 (1부터)
-//   POST /wake     {pc: Tailscale 이름}              → {ok}. 매직 패킷만 보내고 Claude 는 부르지 않는다
-//   POST /transcribe {audio: base64 WAV}         → {text}. 말이 없으면 빈 글자. Groq 로 보내고 Claude 는 부르지 않는다
+//   POST /wake     {pc: Tailscale 이름}              → {ok}. 매직 패킷만 보내고 AI 는 부르지 않는다
+//   POST /transcribe {audio: base64 WAV}         → {text}. 말이 없으면 빈 글자. Groq 로 보내고 AI 는 부르지 않는다
 //   POST /voice    {id, text}                       → {status, message, token}. 일정·할 일·알람을 방 앱에서 추가·조회한다 (voice.mjs)
 //   POST /voice/act {token}                         → {status, message, token}. 추가 취소, 수정·삭제 실행
-//   GET  /health   → {ok}
+//   GET  /health   → {ok, activeAgent, checkedAt}
 //
 // 메모·질문·시킨 말·녹음·답은 메모리에서만 다루고 DB·파일·로그에 쓰지 않는다 (/voice 로 넣은 일정·할 일·알람은 방 앱 DB 에 들어간다). 로그에는 경로·결과·걸린 시간만 남긴다.
 import { createServer } from "node:http";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createAgentPicker, createAgentRunner } from "./agent-picker.mjs";
+import { runAgy } from "./agy.mjs";
 import { ASK, ORGANIZE, runClaude, toAnswer, toOrganized } from "./claude.mjs";
 import { COMMAND, parseCommand, toCommand } from "./command.mjs";
 import { HttpError, parseInput, readJson, tailscaleOwner } from "./request.mjs";
@@ -34,10 +36,28 @@ const ROUTES = {
 };
 export const PER_HOUR = Object.fromEntries(Object.entries(ROUTES).map(([path, r]) => [path, r.perHour]));
 
-export function createMemoAi({ getOwner = tailscaleOwner, run = runClaude, listen = transcribe, wake = sendWake, callRoom, log = () => {}, now = Date.now } = {}) {
+export function createMemoAi({
+  getOwner = tailscaleOwner,
+  run,
+  runners,
+  picker,
+  listen = transcribe,
+  wake = sendWake,
+  callRoom,
+  log = () => {},
+  now = Date.now,
+} = {}) {
   let owner = null;
   let running = 0;
-  const voice = createVoice({ run, call: callRoom, now });
+  const agentPicker = picker ?? createAgentPicker({ log, now });
+  const activeRun =
+    run ??
+    createAgentRunner({
+      picker: agentPicker,
+      runners: { claude: runClaude, agy: runAgy, ...runners },
+      log,
+    });
+  const voice = createVoice({ run: activeRun, call: callRoom, now });
   const direct = { "/transcribe": listen, "/voice": voice.ask };
   const recent = Object.fromEntries(Object.keys(ROUTES).map((path) => [path, []]));
 
@@ -64,7 +84,7 @@ export function createMemoAi({ getOwner = tailscaleOwner, run = runClaude, liste
   }
 
   async function handle(req, res, path) {
-    if (req.method === "GET" && path === "/health") return { ok: true };
+    if (req.method === "GET" && path === "/health") return { ok: true, ...agentPicker.snapshot() };
     if (req.method === "POST" && path === "/wake") {
       await checkUser(req);
       const target = parseWake(await readJson(req));
@@ -90,7 +110,7 @@ export function createMemoAi({ getOwner = tailscaleOwner, run = runClaude, liste
     const gone = new AbortController();
     res.on("close", () => gone.abort());
     try {
-      const result = route.finish(await (route.task ? run(route.task, input, gone.signal) : direct[path](input, gone.signal)), input);
+      const result = route.finish(await (route.task ? activeRun(route.task, input, gone.signal) : direct[path](input, gone.signal)), input);
       if (!result) throw new Error("no usable value");
       return result;
     } finally {
@@ -128,5 +148,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   mkdirSync(logDir, { recursive: true });
   const kst = () => new Date(Date.now() + 9 * 3_600_000).toISOString().slice(0, 19).replace("T", " ");
   const log = (message) => appendFileSync(join(logDir, "memo-ai.log"), `[${kst()}] ${message}\n`);
-  createMemoAi({ log }).listen(PORT, "127.0.0.1", () => log(`메모 AI 서버 시작 127.0.0.1:${PORT}`));
+  const picker = createAgentPicker({ log });
+  const server = createMemoAi({ log, picker });
+  server.on("close", () => picker.stop());
+  server.listen(PORT, "127.0.0.1", () => {
+    log(`메모 AI 서버 시작 127.0.0.1:${PORT}`);
+    picker.start();
+  });
 }

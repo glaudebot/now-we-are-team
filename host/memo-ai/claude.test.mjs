@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { ORGANIZE, claudeArgs, cliEnv, runClaude, toAnswer, toOrganized } from "./claude.mjs";
+import { ORGANIZE, claudeArgs, cliEnv, isQuotaText, runClaude, toAnswer, toOrganized } from "./claude.mjs";
 import { ownerFrom, parseInput } from "./request.mjs";
 
 const OWNER = "me@example.com";
@@ -53,4 +53,17 @@ test("Tailscale 주인 계정 읽기", () => {
   assert.equal(ownerFrom({ Self: { UserID: 7 }, User: { 7: { LoginName: OWNER } } }), OWNER);
   assert.equal(ownerFrom({ Self: { UserID: 7 } }), null);
   assert.equal(ownerFrom(null), null);
+});
+
+test("Claude 한도 오류 판별: 원문은 오류 메시지에 남기지 않는다", async () => {
+  assert.equal(isQuotaText("You've hit your 5-hour limit · resets 3pm (Asia/Seoul)"), true);
+  assert.equal(isQuotaText("API Error: 429 rate_limit_error"), true);
+  assert.equal(isQuotaText("normal output"), false);
+
+  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+  const pending = runClaude(ORGANIZE, MEMO, undefined, { bin: "claude", spawnFn: () => child });
+  child.stdout.write(JSON.stringify({ is_error: true, result: "You've hit your 5-hour limit 비밀이야기" }));
+  await new Promise((r) => setImmediate(r));
+  child.emit("close", 0);
+  await assert.rejects(pending, (err) => err.quota === true && err.message === "claude quota" && !err.message.includes("비밀이야기"));
 });
