@@ -40,8 +40,12 @@ powershell -ExecutionPolicy Bypass -File host\install-watchdog.ps1 # 5분마다 
 - `POST /organize` 시간당 60번, `POST /ask` 시간당 20번, `POST /command` 시간당 60번, 동시에 2개까지. 앱이 연결을 끊으면 Claude 도 멈춰요
 - `/command` 는 적은 말을 정해진 할 일 목록으로 바꿔 폰에 돌려주기만 해요. 데스크톱에는 폰이 다시 검사한 뒤 보내요 (`command.mjs`)
 - `POST /transcribe` 는 `glaudebot/not-a-voice` 의 음성 명령 받아쓰기예요 (시간당 60번, 20초까지). 녹음을 Groq(`whisper-large-v3`, 한도를 넘으면 `whisper-large-v3-turbo`)로 보내 글자만 돌려줘요. 키는 `%USERPROFILE%\.we-are-not-a-team\groq.env` 의 `GROQ_API_KEY` 를 부를 때마다 읽어요 (`transcribe.mjs`)
+- `POST /voice` 는 `not-a-voice` 의 음성 명령 실행이에요 (시간당 60번, `voice.mjs`). 받아쓴 말을 Claude 가 일정·할 일·알람 동작 하나로 바꾸고, 서버가 검사한 뒤 디스패처 프록시(`127.0.0.1:3101/room`)를 거쳐 방 앱의 그 세 API 만 불러요
+  - 추가와 조회는 바로 해요. 수정·삭제·완료·켜고 끄기는 바뀔 내용과 번호표만 돌려주고, 폰에서 `실행`을 눌러 `POST /voice/act` 가 와야 해요. 추가한 것의 `취소`도 같은 경로예요
+  - 번호표는 메모리에만 30분 두고, 그 사이 대상이 바뀌었으면 실행하지 않아요. 같은 요청 번호가 다시 와도 한 번만 넣어요
+  - 추가·조회 때는 말만, 수정·삭제 때는 그 종류의 목록(일정은 지난 30일~앞으로 89일)도 Claude 로 보내요
 - `POST /wake` 는 리모컨 앱의 켜기예요. 같은 공유기에 랜선으로 연결된 데스크톱에 매직 패킷을 보내요 (Claude 는 부르지 않아요). `wake.mjs` 에 이름과 랜카드 주소를 적어 둔 PC 만 켤 수 있어요
-- 메모·질문·시킨 말·녹음·답은 DB·파일·로그·Claude 대화 기록에 남기지 않아요. `host\logs\memo-ai.log` 에는 경로·결과·걸린 시간만 있어요
+- 메모·질문·시킨 말·녹음·답은 (음성 명령으로 넣은 일정·할 일·알람 말고는) DB·파일·로그·Claude 대화 기록에 남기지 않아요. `host\logs\memo-ai.log` 에는 경로·결과·걸린 시간만 있어요
 - `start.ps1` 이 켜고 포트도 열어요. 코드가 바뀌면 `start.ps1` 을 다시 실행해요 (디스패처 자기 갱신은 이 서버를 다시 켜지 않아요)
 - 끄기: `tailscale serve --https=8444 off`. 다시 켜지 않으려면 `start.ps1 -SkipMemoAi`
 - 테스트: `node --test host/memo-ai/*.test.mjs`

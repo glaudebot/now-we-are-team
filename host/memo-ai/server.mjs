@@ -11,7 +11,7 @@
 //   POST /voice/act {token}                         → {status, message, token}. 추가 취소, 수정·삭제 실행
 //   GET  /health   → {ok}
 //
-// 메모·질문·시킨 말·녹음·답은 메모리에서만 다루고 DB·파일·로그에 쓰지 않는다. 로그에는 경로·결과·걸린 시간만 남긴다.
+// 메모·질문·시킨 말·녹음·답은 메모리에서만 다루고 DB·파일·로그에 쓰지 않는다 (/voice 로 넣은 일정·할 일·알람은 방 앱 DB 에 들어간다). 로그에는 경로·결과·걸린 시간만 남긴다.
 import { createServer } from "node:http";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
