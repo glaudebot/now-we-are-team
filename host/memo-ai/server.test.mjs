@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createAgentPicker } from "./agent-picker.mjs";
 import { createMemoAi, PER_HOUR } from "./server.mjs";
 
 const OWNER = "me@example.com";
@@ -121,5 +122,79 @@ test("켜기는 주인만, 아는 PC 에만 신호를 보내고 Claude 를 부�
     assert.equal(failed.status, 502);
     assert.deepEqual(await failed.json(), { error: "wake_failed" });
     assert.match(logs[2], /^\/wake 200 /);
+  });
+});
+
+test("에이전트 선택·한도 폴백·/health 상태 노출", async () => {
+  const now = Date.parse("2027-01-01T12:00:00.000Z");
+  const payload = {
+    agy_availability: { state: "alive", available_for_llm: true },
+    quotas: {
+      claude: { measured_at: "2027-01-01T11:50:00.000Z", groups: [{ name: null, five_hour: { used_pct: 95, resets_at: "2027-01-01T14:00:00.000Z" }, weekly: { used_pct: 20, resets_at: "2027-01-07T00:00:00.000Z" } }] },
+      agy: { measured_at: "2027-01-01T11:50:00.000Z", groups: [{ name: "Gemini", five_hour: { used_pct: 10, resets_at: "2027-01-01T14:00:00.000Z" }, weekly: { used_pct: 30, resets_at: "2027-01-07T00:00:00.000Z" } }] },
+    },
+  };
+  let polls = 0;
+  const picker = createAgentPicker({
+    fetchFn: async () => {
+      polls += 1;
+      return Response.json(payload);
+    },
+    now: () => now,
+  });
+  await picker.refresh();
+  assert.equal(polls, 1);
+
+  const used = [];
+  let agyMode = "ok";
+  const runners = {
+    agy: async () => {
+      used.push("agy");
+      if (agyMode === "error") throw new Error("agy exit 1");
+      if (agyMode === "timeout") throw Object.assign(new Error("agy exit timeout"), { timeout: true });
+      if (agyMode === "quota") throw Object.assign(new Error("agy quota"), { quota: true });
+      return ok();
+    },
+    claude: async () => {
+      used.push("claude");
+      return ok();
+    },
+  };
+
+  await withServer({ picker, runners }, async (post, logs, base) => {
+    // /health 에 현재 activeAgent·checkedAt 만 노출
+    assert.deepEqual(await (await fetch(`${base}/health`)).json(), {
+      ok: true,
+      activeAgent: "agy",
+      checkedAt: "2027-01-01T12:00:00.000Z",
+    });
+
+    // 요청 시 추가 폴링 없이 agy 상수로 실행
+    assert.equal((await post("/organize", MEMO)).status, 200);
+    assert.equal(polls, 1);
+    assert.deepEqual(used, ["agy"]);
+
+    // 일반 오류 → 이번 요청만 claude 로 폴백하고 /health activeAgent 는 agy 유지
+    agyMode = "error";
+    assert.equal((await post("/organize", MEMO)).status, 200);
+    assert.deepEqual(used, ["agy", "agy", "claude"]);
+    assert.equal((await (await fetch(`${base}/health`)).json()).activeAgent, "agy");
+
+    // 시간 초과 → 반대쪽으로 넘기지 않고 502 반환
+    agyMode = "timeout";
+    assert.equal((await post("/organize", MEMO)).status, 502);
+    assert.deepEqual(used, ["agy", "agy", "claude", "agy"]);
+    assert.equal((await (await fetch(`${base}/health`)).json()).activeAgent, "agy");
+
+    // agy 한도 초과 → claude 로 자동 폴백하고 상수 갱신
+    agyMode = "quota";
+    assert.equal((await post("/organize", MEMO)).status, 200);
+    assert.deepEqual(used, ["agy", "agy", "claude", "agy", "agy", "claude"]);
+    assert.equal((await (await fetch(`${base}/health`)).json()).activeAgent, "claude");
+
+    // 다음 요청은 곧바로 claude 로 실행
+    assert.equal((await post("/organize", MEMO)).status, 200);
+    assert.deepEqual(used, ["agy", "agy", "claude", "agy", "agy", "claude", "claude"]);
+    assert.ok(!/비밀이야기|치과/.test(logs.join("\n")));
   });
 });
