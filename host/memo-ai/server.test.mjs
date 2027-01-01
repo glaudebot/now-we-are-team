@@ -146,11 +146,13 @@ test("에이전트 선택·한도 폴백·/health 상태 노출", async () => {
   assert.equal(polls, 1);
 
   const used = [];
-  let agyFail = false;
+  let agyMode = "ok";
   const runners = {
     agy: async () => {
       used.push("agy");
-      if (agyFail) throw Object.assign(new Error("agy quota"), { quota: true });
+      if (agyMode === "error") throw new Error("agy exit 1");
+      if (agyMode === "timeout") throw Object.assign(new Error("agy exit timeout"), { timeout: true });
+      if (agyMode === "quota") throw Object.assign(new Error("agy quota"), { quota: true });
       return ok();
     },
     claude: async () => {
@@ -172,15 +174,27 @@ test("에이전트 선택·한도 폴백·/health 상태 노출", async () => {
     assert.equal(polls, 1);
     assert.deepEqual(used, ["agy"]);
 
-    // agy 한도 초과 → claude 로 자동 폴백하고 상수 갱신
-    agyFail = true;
+    // 일반 오류 → 이번 요청만 claude 로 폴백하고 /health activeAgent 는 agy 유지
+    agyMode = "error";
     assert.equal((await post("/organize", MEMO)).status, 200);
     assert.deepEqual(used, ["agy", "agy", "claude"]);
+    assert.equal((await (await fetch(`${base}/health`)).json()).activeAgent, "agy");
+
+    // 시간 초과 → 반대쪽으로 넘기지 않고 502 반환
+    agyMode = "timeout";
+    assert.equal((await post("/organize", MEMO)).status, 502);
+    assert.deepEqual(used, ["agy", "agy", "claude", "agy"]);
+    assert.equal((await (await fetch(`${base}/health`)).json()).activeAgent, "agy");
+
+    // agy 한도 초과 → claude 로 자동 폴백하고 상수 갱신
+    agyMode = "quota";
+    assert.equal((await post("/organize", MEMO)).status, 200);
+    assert.deepEqual(used, ["agy", "agy", "claude", "agy", "agy", "claude"]);
     assert.equal((await (await fetch(`${base}/health`)).json()).activeAgent, "claude");
 
     // 다음 요청은 곧바로 claude 로 실행
     assert.equal((await post("/organize", MEMO)).status, 200);
-    assert.deepEqual(used, ["agy", "agy", "claude", "claude"]);
+    assert.deepEqual(used, ["agy", "agy", "claude", "agy", "agy", "claude", "claude"]);
     assert.ok(!/비밀이야기|치과/.test(logs.join("\n")));
   });
 });

@@ -28,6 +28,10 @@ export function quotaError(message) {
   return Object.assign(new Error(message), { quota: true });
 }
 
+export function timeoutError(message) {
+  return Object.assign(new Error(message), { timeout: true });
+}
+
 const str = { type: "string" };
 const schema = (properties) =>
   JSON.stringify({ type: "object", properties, required: Object.keys(properties), additionalProperties: false });
@@ -131,8 +135,10 @@ export function runClaude(task, input, signal, { bin = claudeBin(), spawnFn = sp
     child.stdin.on("error", () => {});
     child.on("close", (code) => {
       if (code !== 0) {
+        if (signal?.aborted) return reject(new Error("aborted"));
         if (isQuotaText(errOut) || isQuotaText(out)) return reject(quotaError("claude quota"));
-        return reject(new Error(`claude exit ${code ?? "timeout"}`));
+        if (code === null) return reject(timeoutError("claude exit timeout"));
+        return reject(new Error(`claude exit ${code}`));
       }
       try {
         const result = JSON.parse(out);

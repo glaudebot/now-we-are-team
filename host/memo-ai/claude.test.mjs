@@ -66,4 +66,11 @@ test("Claude 한도 오류 판별: 원문은 오류 메시지에 남기지 않�
   await new Promise((r) => setImmediate(r));
   child.emit("close", 0);
   await assert.rejects(pending, (err) => err.quota === true && err.message === "claude quota" && !err.message.includes("비밀이야기"));
+
+  // 시간 초과(code === null)는 timeout: true 로 분류한다.
+  const timeoutChild = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+  const timeoutPending = runClaude(ORGANIZE, MEMO, undefined, { bin: "claude", spawnFn: () => timeoutChild });
+  await new Promise((r) => setImmediate(r));
+  timeoutChild.emit("close", null);
+  await assert.rejects(timeoutPending, (err) => err.timeout === true && err.message === "claude exit timeout");
 });

@@ -1,6 +1,6 @@
 // 1시간마다 방 서버의 쿼터(heartbeats)를 폴링해 Claude·Agy 중 여유로운 에이전트 상수를 유지한다.
 // 요청이 들어올 때는 매번 조회하지 않고 메모리의 activeAgent 만 보고 실행한다.
-// 실행 중 한도 초과·일시 실패가 나면 1회 한정 반대 에이전트로 폴백하고 상수도 함께 갱신한다.
+// 실행 중 한도 초과·일시 실패가 나면 1회 한정 반대 에이전트로 폴백하며, activeAgent 상수는 한도 초과일 때만 바꾼다 (취소·시간 초과는 폴백 제외).
 
 export const HEARTBEATS_URL = "http://127.0.0.1:3101/room/api/agents/heartbeats";
 export const POLL_INTERVAL_MS = 60 * 60_000;
@@ -152,10 +152,15 @@ function isAborted(err, signal) {
   return Boolean(signal?.aborted || err?.name === "AbortError" || err?.message === "aborted");
 }
 
+function isTimeout(err) {
+  return Boolean(err?.timeout || err?.name === "TimeoutError" || /\btimeout\b/i.test(String(err?.message ?? "")));
+}
+
 /**
  * picker 의 activeAgent 상수만 보고 실행한다.
- * 실행 중 한도 초과·일시 실패가 나면 1회 한정 반대 에이전트로 폴백하고, 성공 시 상수도 반대쪽으로 갱신한다.
- * 앱이 연결을 끊어 취소된 요청(aborted)은 폴백하지 않는다.
+ * 실행 중 한도 초과·일시 실패가 나면 1회 한정 반대 에이전트로 폴백한다.
+ * - 한도 초과(quota: true)일 때만 activeAgent 상수도 반대쪽으로 갱신한다.
+ * - 앱이 연결을 끊어 취소된 요청(aborted)과 시간 초과(timeout)는 폴백하지 않는다.
  */
 export function createAgentRunner({ picker, runners, log = () => {} }) {
   return async function runWithFallback(task, input, signal) {
@@ -165,14 +170,14 @@ export function createAgentRunner({ picker, runners, log = () => {} }) {
     try {
       return await runPrimary(task, input, signal);
     } catch (firstErr) {
-      if (isAborted(firstErr, signal)) throw firstErr;
+      if (isAborted(firstErr, signal) || isTimeout(firstErr)) throw firstErr;
       const secondary = picker.other(primary);
       const runSecondary = runners[secondary];
       if (typeof runSecondary !== "function") throw firstErr;
       const reason = firstErr?.quota ? "quota_fallback" : "error_fallback";
       log(`agent fallback ${primary}->${secondary} (${reason})`);
       const result = await runSecondary(task, input, signal);
-      picker.switchTo(secondary, reason);
+      if (firstErr?.quota) picker.switchTo(secondary, reason);
       return result;
     }
   };

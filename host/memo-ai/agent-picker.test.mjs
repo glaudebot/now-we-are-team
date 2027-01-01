@@ -151,22 +151,21 @@ test("폴러: 시작 시 1회 + 1시간 간격 갱신, 실패 시 claude 복귀,
   assert.equal(cleared, true);
 });
 
-test("러너: 한도 초과·일시 실패 시 1회 반대 에이전트 폴백 및 상수 갱신, 취소는 폴백 안 함", async () => {
+test("러너: 한도 초과일 때만 activeAgent 전환, 일반 오류는 그 요청만 폴백, 취소·시간 초과는 폴백 안 함", async () => {
   const picker = createAgentPicker({ fetchFn: async () => Response.json(makePayload()), now: () => NOW });
   await picker.refresh();
   assert.equal(picker.current(), "agy");
 
   const calls = [];
   const logs = [];
-  const quotaErr = Object.assign(new Error("agy quota"), { quota: true });
-  let agyFail = quotaErr;
+  let agyErr = new Error("agy exit 1");
   const run = createAgentRunner({
     picker,
     log: (m) => logs.push(m),
     runners: {
       agy: async () => {
         calls.push("agy");
-        if (agyFail) throw agyFail;
+        if (agyErr) throw agyErr;
         return { ok: "agy" };
       },
       claude: async () => {
@@ -176,18 +175,45 @@ test("러너: 한도 초과·일시 실패 시 1회 반대 에이전트 폴백 �
     },
   });
 
-  // agy 한도 초과 → claude 로 폴백하고 상수도 claude 로 바뀜
+  // 1) 일반 오류(quota 아님) → 이번 요청만 claude 로 폴백하고 activeAgent 상수는 agy 유지
+  assert.deepEqual(await run({}, {}), { ok: "claude" });
+  assert.deepEqual(calls, ["agy", "claude"]);
+  assert.equal(picker.current(), "agy");
+  assert.ok(logs.some((l) => l.includes("fallback agy->claude (error_fallback)")));
+
+  // 2) 다음 요청은 여전히 agy 로 먼저 시도하고, 이번엔 한도 초과 → claude 로 폴백 + 상수도 claude 로 전환
+  calls.length = 0;
+  agyErr = Object.assign(new Error("agy quota"), { quota: true });
   assert.deepEqual(await run({}, {}), { ok: "claude" });
   assert.deepEqual(calls, ["agy", "claude"]);
   assert.equal(picker.current(), "claude");
   assert.ok(logs.some((l) => l.includes("fallback agy->claude (quota_fallback)")));
 
-  // 다음 요청은 곧바로 claude 만 부른다
+  // 3) 다음 요청은 곧바로 claude 만 부른다
   calls.length = 0;
   assert.deepEqual(await run({}, {}), { ok: "claude" });
   assert.deepEqual(calls, ["claude"]);
 
-  // 취소(aborted)는 반대쪽으로 폴백하지 않는다
+  // 4) 시간 초과는 반대쪽으로 폴백하지 않는다
+  const timeoutCalls = [];
+  const timeoutRun = createAgentRunner({
+    picker,
+    runners: {
+      claude: async () => {
+        timeoutCalls.push("claude");
+        throw Object.assign(new Error("claude exit timeout"), { timeout: true });
+      },
+      agy: async () => {
+        timeoutCalls.push("agy");
+        return { ok: true };
+      },
+    },
+  });
+  await assert.rejects(timeoutRun({}, {}), /timeout/);
+  assert.deepEqual(timeoutCalls, ["claude"]);
+  assert.equal(picker.current(), "claude");
+
+  // 5) 취소(aborted)는 반대쪽으로 폴백하지 않는다
   const ac = new AbortController();
   ac.abort();
   const abortCalls = [];
@@ -207,12 +233,12 @@ test("러너: 한도 초과·일시 실패 시 1회 반대 에이전트 폴백 �
   await assert.rejects(abortRun({}, {}, ac.signal), /aborted/);
   assert.deepEqual(abortCalls, ["claude"]);
 
-  // 둘 다 실패하면 상수를 뒤집지 않고 오류를 던진다
+  // 6) 둘 다 실패하면 상수를 뒤집지 않고 오류를 던진다
   const bothFail = createAgentRunner({
     picker,
     runners: {
       claude: async () => {
-        throw new Error("claude exit 1");
+        throw Object.assign(new Error("claude quota"), { quota: true });
       },
       agy: async () => {
         throw new Error("agy exit 1");
