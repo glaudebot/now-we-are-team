@@ -14,7 +14,7 @@ const MEETING = { title: "회의", start: "2027-01-04", end: "2027-01-04", start
 const ALARM = { time: "07:10", label: "", date: null, days: [1, 2, 3, 4, 5], enabled: true, skipDate: null };
 
 /** 모델과 방 앱을 흉내 낸다. 쓰기는 calls 에 남는다. */
-function setup({ answers, events = [], todos = [], alarms = [], devices = [{}], revision = 3 }) {
+function setup({ answers, events = [], todos = [], alarms = [], devices = [{}], revision = 3, replaced = 0, requestStatus = "pending" }) {
   const calls = [];
   const inputs = [];
   let t = NOW;
@@ -23,6 +23,7 @@ function setup({ answers, events = [], todos = [], alarms = [], devices = [{}], 
     if (method !== "GET") {
       if (room.fail) throw room.fail;
       calls.push({ method, kind, id, body });
+      if (kind === "request") return { request: { status: requestStatus }, replaced };
       const item = { id: body?.id, data: { days: [], date: TODAY, enabled: true, ...body }, revision: 1, deletedAt: null };
       if (method === "POST") (kind === "todo" ? todos : alarms).push({ ...item });
       return { [kind]: item };
@@ -118,37 +119,48 @@ test("조회: 모델에 목록을 보내지 않고 읽기만 한다", async () =
   assert.equal(s.calls.length, 0);
 });
 
-test("수정·삭제: 실행을 눌러야 바뀐다", async () => {
+test("수정·삭제: 항목은 그대로 두고 요청만 쌓는다", async () => {
   const s = setup({ answers: [read("change", "event"), pick("delete", 1)], events: [occurrence(MEETING)] });
   const a = await ask(s);
-  assert.equal(a.status, "confirm");
-  assert.equal(s.calls.length, 0);
-  assert.equal((await s.voice.act(a.token)).status, "done");
-  assert.deepEqual(s.calls, [{ method: "DELETE", kind: "event", id: "e1", body: undefined }]);
+  const before = "회의 · 1월 4일(월) 오후 3시~오후 4시 30분";
+  assert.deepEqual(a, { status: "info", message: `회의 일정 삭제 요청을 보냈어요.\n${before}`, token: null });
+  assert.deepEqual(s.calls, [{
+    method: "POST", kind: "request", id: undefined,
+    body: { id: "request-1", kind: "event", op: "delete", itemId: "e1", revision: 3, patch: null, before, after: null, note: "" },
+  }]);
+
+  const moved = setup({ answers: [read("change", "event"), pick("update", 1, { time: "17:00" })], events: [occurrence(MEETING)], replaced: 1 });
+  assert.match((await ask(moved)).message, /^회의 일정 수정 요청을 보냈어요\.\n전: .*3시.*\n후: .*5시.*\n앞서 보낸 요청은/);
+  assert.deepEqual(moved.calls[0].body.patch, { startTime: "17:00", endTime: "18:30" });
 });
 
-test("그 사이 바뀌었거나 오래됐으면 실행하지 않는다", async () => {
-  const make = () => setup({ answers: [read("change", "event"), pick("delete", 1)], events: [occurrence(MEETING)] });
-  const changed = make();
-  const a = await ask(changed);
-  changed.room.revision = 4;
-  assert.match((await changed.voice.act(a.token)).message, /그 사이/);
-  assert.equal(changed.calls.length, 0);
-
-  const old = make();
-  const b = await ask(old);
-  old.later(KEEP_MS + 1);
-  assert.throws(() => old.voice.act(b.token), { status: 410 });
-  assert.throws(() => old.voice.act(undefined), { status: 410 });
+test("알람 요청: 실행하기 전까지 지금대로라고 알린다", async () => {
+  const change = async (op, value) => {
+    const s = setup({ answers: [read("change", "alarm"), pick(op, 1)], alarms: [{ id: "a1", revision: 2, data: value, next: { date: "2027-01-04" } }] });
+    return { message: (await ask(s)).message, body: s.calls[0].body };
+  };
+  const skip = await change("skip", ALARM);
+  assert.match(skip.message, /^오전 7시 10분 알람 건너뛰기 요청을 보냈어요/);
+  assert.equal(skip.body.note, "1월 4일(월) 한 번만 건너뛰어요.\n실행하기 전까지는 그대로 울려요.");
+  assert.deepEqual(skip.body.patch, { skipDate: "2027-01-04" });
+  assert.equal((await change("on", { ...ALARM, enabled: false })).body.note, "실행하기 전까지는 울리지 않아요.");
 });
 
-test("실패한 실행은 다시 누를 수 있다", async () => {
-  const s = setup({ answers: [read("change", "event"), pick("delete", 1)], events: [occurrence(MEETING)] });
+test("이미 처리한 요청이 다시 오면 보냈다고 하지 않는다", async () => {
+  const s = setup({ answers: [read("change", "event"), pick("delete", 1)], events: [occurrence(MEETING)], requestStatus: "done" });
+  assert.equal((await ask(s)).message, "이미 처리한 요청이에요.");
+});
+
+test("추가 취소: 오래됐으면 거절하고, 실패하면 다시 누를 수 있다", async () => {
+  const s = setup({ answers: [read("add", "todo", { title: "우유" })] });
   const a = await ask(s);
   s.room.fail = new Error("끊김");
   await assert.rejects(s.voice.act(a.token));
   s.room.fail = null;
   assert.equal((await s.voice.act(a.token)).status, "done");
+  s.later(KEEP_MS + 1);
+  assert.throws(() => s.voice.act(a.token), { status: 410 });
+  assert.throws(() => s.voice.act(undefined), { status: 410 });
 });
 
 test("반복 일정의 날짜는 첫 날짜를 옮긴 만큼 옮긴다", async () => {
@@ -159,29 +171,30 @@ test("반복 일정의 날짜는 첫 날짜를 옮긴 만큼 옮긴다", async (
   });
   const a = await ask(s);
   assert.match(a.message, /반복 일정 전체/);
-  await s.voice.act(a.token);
-  assert.deepEqual(s.calls[0].body, { start: "2026-12-08", end: "2026-12-08" });
+  assert.equal(s.calls[0].body.note, "반복 일정 전체가 바뀌어요.");
+  assert.deepEqual(s.calls[0].body.patch, { start: "2026-12-08", end: "2026-12-08" });
 });
 
 test("이미 시작한 반복은 원래 회차가 남는 날짜 옮기기를 하지 않는다", async () => {
   const move = async (repeat, date, start) => {
     const value = { ...MEETING, repeat };
     const s = setup({ answers: [read("change", "event"), pick("update", 1, { date })], events: [occurrence(value, { original: { ...value, start, end: start } })] });
-    return (await ask(s)).status;
+    await ask(s);
+    return s.calls.length ? "sent" : "info";
   };
   assert.equal(await move("DAILY", "2027-01-05", "2026-12-07"), "info");
   assert.equal(await move("WEEKLY", "2027-01-11", "2026-12-07"), "info");
-  assert.equal(await move("WEEKLY", "2027-01-10", "2026-12-07"), "confirm");
+  assert.equal(await move("WEEKLY", "2027-01-10", "2026-12-07"), "sent");
   // 아직 시작하지 않았으면 첫 날짜를 옮기는 것이라 괜찮다.
-  assert.equal(await move("DAILY", "2027-01-05", "2027-01-04"), "confirm");
-  assert.equal(await move("WEEKLY", "2027-01-11", "2027-01-04"), "confirm");
+  assert.equal(await move("DAILY", "2027-01-05", "2027-01-04"), "sent");
+  assert.equal(await move("WEEKLY", "2027-01-11", "2027-01-04"), "sent");
 });
 
-test("고르는 사이 일정이 바뀌었으면 확인도 묻지 않는다", async () => {
+test("고르는 사이 일정이 바뀌었으면 요청을 쌓지 않는다", async () => {
   const s = setup({ answers: [read("change", "event"), pick("delete", 1)], events: [occurrence(MEETING, { original: { ...MEETING, start: "2027-01-06", end: "2027-01-06" } })] });
   const a = await ask(s);
   assert.match(a.message, /그 사이/);
-  assert.equal(a.token, null);
+  assert.equal(s.calls.length, 0);
 });
 
 test("추가 취소: 그 사이 고쳤으면 지우지 않고, 이미 지웠으면 취소된 것으로 본다", async () => {
@@ -232,7 +245,7 @@ test("서버: 주인만 쓰고, 말과 내용은 로그에 없다", async () => 
     run: async (task) => (task === CHANGE ? pick("done", 1) : read("change", "todo")),
     callRoom: async (method) => {
       if (method === "GET") return { todos: [{ id: "t1", revision: 1, data: { title: "비밀우유", due: null, done: false } }] };
-      return {};
+      return { request: { status: "pending" }, replaced: 0 };
     },
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
@@ -248,8 +261,8 @@ test("서버: 주인만 쓰고, 말과 내용은 로그에 없다", async () => 
     assert.equal((await post("/voice/act", { token: "x" }, "you@example.com")).code, 403);
     assert.equal((await post("/voice", { text: "x" })).code, 400);
     const a = await post("/voice", body);
-    assert.equal(a.status, "confirm");
-    assert.equal((await post("/voice/act", { token: a.token })).status, "done");
+    assert.equal(a.status, "info");
+    assert.match(a.message, /완료 요청을 보냈어요/);
     assert.equal((await post("/voice/act", { token: "x" })).code, 410);
     assert.equal((await post("/voice/act", null)).code, 410);
     assert.ok(!/비밀|우유/.test(logs.join("\n")));
