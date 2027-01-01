@@ -7,11 +7,11 @@
 //                  → {steps:[{type, value?}], reason}. launch·folder·button 의 value 는 그 목록의 번호 (1부터)
 //   POST /wake     {pc: Tailscale 이름}              → {ok}. 매직 패킷만 보내고 AI 는 부르지 않는다
 //   POST /transcribe {audio: base64 WAV}         → {text}. 말이 없으면 빈 글자. Groq 로 보내고 AI 는 부르지 않는다
-//   POST /voice    {id, text}                       → {status, message, token}. 일정·할 일·알람을 방 앱에서 추가·조회한다 (voice.mjs)
-//   POST /voice/act {token}                         → {status, message, token}. 추가 취소, 수정·삭제 실행
+//   POST /voice    {id, text}                       → {status, message, token}. 일정·할 일·알람을 방 앱에서 추가·조회하고, 수정·삭제는 음성 요청함에 쌓는다 (voice.mjs)
+//   POST /voice/act {token}                         → {status, message, token}. 추가 취소
 //   GET  /health   → {ok, activeAgent, checkedAt}
 //
-// 메모·질문·시킨 말·녹음·답은 메모리에서만 다루고 DB·파일·로그에 쓰지 않는다 (/voice 로 넣은 일정·할 일·알람은 방 앱 DB 에 들어간다). 로그에는 경로·결과·걸린 시간만 남긴다.
+// 메모·질문·시킨 말·녹음·답은 메모리에서만 다루고 DB·파일·로그에 쓰지 않는다 (/voice 로 넣은 일정·할 일·알람과 음성 요청은 방 앱 DB 에 들어간다). 로그에는 경로·결과·걸린 시간만 남긴다.
 import { createServer } from "node:http";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";

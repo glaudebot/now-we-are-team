@@ -1,17 +1,18 @@
 // 음성 명령 실행 (not-a-voice): 받아쓴 말을 일정·할 일·알람 동작 하나로 바꿔 방 앱 API 로 실행한다.
-// 추가와 조회는 바로 하고, 수정·삭제는 바뀔 내용과 번호표(token)만 돌려준 뒤 폰에서 `실행`을 눌러야 한다.
+// 추가와 조회는 바로 하고, 수정·삭제는 방 앱의 음성 요청함에 쌓기만 한다. 실행은 사용자가 방 앱에서 골라서 한다 (#7644).
 // 말과 목록은 메모리에서만 다루고, 오류에도 내용을 담지 않는다.
 import { randomUUID } from "node:crypto";
 import { HttpError } from "./request.mjs";
 
-/** 디스패처 프록시가 키를 붙인다. 여기서는 아래 세 경로만 부른다. */
+/** 디스패처 프록시가 키를 붙인다. 여기서는 아래 네 경로만 부른다. */
 const ROOM = "http://127.0.0.1:3101/room";
-const PATHS = { event: "/api/calendar/events", todo: "/api/calendar/todos", alarm: "/api/alarms" };
+const PATHS = { event: "/api/calendar/events", todo: "/api/calendar/todos", alarm: "/api/alarms", request: "/api/voice-requests" };
 const NAMES = { event: "일정", todo: "할 일", alarm: "알람" };
+const OPS = { update: "수정", delete: "삭제", done: "완료", undone: "완료 취소", on: "켜기", off: "끄기", skip: "건너뛰기" };
 const REPEATS = { NONE: "", DAILY: "매일", WEEKLY: "매주", MONTHLY: "매월", YEARLY: "매년", LUNAR_YEARLY: "음력 매년" };
 const API_TIMEOUT_MS = 15_000;
 const WORK_TIMEOUT_MS = 60_000;
-/** 버튼(`취소`·`실행`)과 같은 요청을 기억하는 시간 */
+/** `취소` 버튼과 같은 요청을 기억하는 시간 */
 export const KEEP_MS = 30 * 60_000;
 const MAX_TEXT = 1000;
 const MAX_ITEMS = 300;
@@ -402,7 +403,7 @@ export function createVoice({ run, call = callRoom, now = Date.now }) {
     return say(`${when}${name} ${values.length}개\n${lines.join("\n")}`);
   }
 
-  async function change(input, kind, at, signal) {
+  async function change(id, input, kind, at, signal) {
     const today = at.slice(0, 10);
     const items = (await loadItems(call, kind, today)).slice(0, MAX_ITEMS);
     if (!items.length) return say(`바꿀 ${NAMES[kind]}이 없어요.`);
@@ -431,21 +432,27 @@ export function createVoice({ run, call = callRoom, now = Date.now }) {
         patch.end = addDays(patch.start, diffDays(after.start, after.end));
       }
     }
-    const all = kind === "event" && before.repeat !== "NONE" ? `반복 일정 전체가 ${patch ? "바뀌어요" : "지워져요"}.\n` : "";
-    const skipped = patch?.skipDate ? `\n${dateText(patch.skipDate, today)} 한 번만 건너뛰어요.` : "";
-    const token = ticket(async () => {
-      if ((await revisionOf(kind, item.id)) !== item.revision) throw new Refused(changedMeanwhile(kind));
-      await call(patch ? "PATCH" : "DELETE", kind, { id: item.id, body: patch ?? undefined });
-      if (!patch) return `지웠어요.\n${describe(kind, before, today)}`;
-      const notes = kind === "alarm" && after.enabled && !skipped ? await alarmNotes(item.id) : "";
-      return `바꿨어요.\n${describe(kind, after, today)}${skipped}${notes}`;
+    // 모델이 고르는 사이 앱이 연결을 끊었으면 요청도 쌓지 않는다.
+    if (signal.aborted) throw new Error("aborted");
+    const notes = [];
+    if (kind === "event" && before.repeat !== "NONE") notes.push(`반복 일정 전체가 ${patch ? "바뀌어요" : "지워져요"}.`);
+    if (patch?.skipDate) notes.push(`${dateText(patch.skipDate, today)} 한 번만 건너뛰어요.`);
+    if (kind === "alarm") notes.push(before.enabled ? "실행하기 전까지는 그대로 울려요." : "실행하기 전까지는 울리지 않아요.");
+    // 요청함은 한 칸에 2000자까지 받는다. 폰에서 온 할 일 제목은 더 길 수 있다.
+    const was = describe(kind, before, today).slice(0, 500);
+    const will = a.op === "update" ? describe(kind, after, today).slice(0, 500) : null;
+    const note = notes.join("\n");
+    const { request, replaced } = await call("POST", "request", {
+      body: { id, kind, op: a.op, itemId: item.id, revision: item.revision, patch, before: was, after: will, note },
     });
-    const message = !patch
-      ? `${NAMES[kind]}을 지울까요? 되돌릴 수 없어요.\n${all}${describe(kind, before, today)}`
-      : skipped
-        ? `이 알람을 한 번 건너뛸까요?\n${describe(kind, before, today)}${skipped}`
-        : `이렇게 바꿀까요?\n${all}전: ${describe(kind, before, today)}\n후: ${describe(kind, after, today)}`;
-    return { status: "confirm", message, token };
+    if (request.status !== "pending") return say("이미 처리한 요청이에요.");
+    const name = kind === "alarm" ? before.label || timeText(before.time) : before.title.slice(0, 100);
+    return say([
+      `${name} ${NAMES[kind]} ${OPS[a.op]} 요청을 보냈어요.`,
+      will ? `전: ${was}\n후: ${will}` : was,
+      note,
+      replaced ? "앞서 보낸 요청은 이 요청으로 바꿨어요." : "",
+    ].filter(Boolean).join("\n"));
   }
 
   async function revisionOf(kind, id) {
@@ -464,12 +471,12 @@ export function createVoice({ run, call = callRoom, now = Date.now }) {
     const limited = AbortSignal.any([signal, AbortSignal.timeout(WORK_TIMEOUT_MS)]);
     const a = await run(READ, input, limited);
     if (a?.action === "none" || a?.kind === "none") return say(line(a.reason, 200) || "무슨 말인지 알아듣지 못했어요.");
-    if (!Object.hasOwn(PATHS, a?.kind ?? "")) throw new Error("no usable value");
+    if (!Object.hasOwn(NAMES, a?.kind ?? "")) throw new Error("no usable value");
     // 앱이 그 사이 연결을 끊었으면 아무것도 바꾸지 않는다.
     if (limited.aborted) throw new Error("aborted");
     if (a.action === "add") return await add(id, a, today);
     if (a.action === "list") return await list(a, today);
-    if (a.action === "change") return await change(input, a.kind, at.slice(0, 16), limited);
+    if (a.action === "change") return await change(id, input, a.kind, at.slice(0, 16), limited);
     throw new Error("no usable value");
   }
 
@@ -479,7 +486,7 @@ export function createVoice({ run, call = callRoom, now = Date.now }) {
   });
 
   return {
-    /** → {status: "added"(취소할 수 있음)·"confirm"(실행을 눌러야 함)·"info", message, token} */
+    /** → {status: "added"(취소할 수 있음)·"info", message, token} */
     ask(input, signal) {
       forget();
       const old = asked.get(input.id);
