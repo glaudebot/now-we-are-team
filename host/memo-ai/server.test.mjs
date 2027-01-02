@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createAgentPicker } from "./agent-picker.mjs";
-import { createMemoAi, PER_HOUR, readRepoCommit } from "./server.mjs";
+import { createMemoAi, DEFAULT_ROUTES, PER_HOUR, readRepoCommit } from "./server.mjs";
 
 const OWNER = "me@example.com";
 const HEADERS = { "Content-Type": "application/json", "Tailscale-User-Login": OWNER };
@@ -163,13 +163,25 @@ test("에이전트 선택·한도 폴백·/health 상태 노출", async () => {
 
   const sampleCommit = "a".repeat(40);
   await withServer({ picker, runners, commit: sampleCommit, pid: 4321 }, async (post, logs, base) => {
-    // /health 에 commit·pid·activeAgent·checkedAt 노출
+    // /health 에 commit·pid·activeAgent·checkedAt·routes·lanes 노출
     assert.deepEqual(await (await fetch(`${base}/health`)).json(), {
       ok: true,
       commit: sampleCommit,
       pid: 4321,
       activeAgent: "agy",
       checkedAt: "2027-01-01T12:00:00.000Z",
+      routes: [
+        "/organize",
+        "/ask",
+        "/command",
+        "/portfolio/parse",
+        "/screenshots/classify",
+        "/transcribe",
+        "/voice",
+        "/voice/act",
+        "/wake",
+      ],
+      lanes: { text: 0, image: 0, external: 0 },
     });
 
     // 요청 시 추가 폴링 없이 agy 상수로 실행
@@ -312,4 +324,139 @@ test("/portfolio/parse 와 /screenshots/classify: 인증·크기·라우트별 �
     ]);
     assert.ok(!/비밀계좌|삼성전자|\/9j\//.test(logs.join("\n")));
   });
+});
+
+function fakeWavBase64() {
+  const buf = Buffer.alloc(64);
+  buf.write("RIFF", 0, "latin1");
+  buf.write("WAVEfmt ", 8, "latin1");
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(16_000, 24);
+  buf.writeUInt16LE(16, 34);
+  return buf.toString("base64");
+}
+
+test("실행 레인 분리와 /health 실시간 실행 수: text·image·external 이 서로 429 로 막지 않는다", async () => {
+  const JPEG = { mediaType: "image/jpeg", data: "/9j/4AAQ" };
+  const gates = [];
+  const waitGate = (tag) =>
+    new Promise((resolve) => {
+      gates.push({ tag, resolve });
+    });
+  const started = [];
+  const markStart = (tag) => started.push(tag);
+
+  const run = async (task, input) => {
+    if (input.images) {
+      markStart("shot");
+      await waitGate("shot");
+      return { photos: [{ number: 1, kind: "receipt" }] };
+    }
+    if (input.image) {
+      markStart("portfolio-img");
+      await waitGate("portfolio-img");
+      return { broker: "토스증권", assets: [] };
+    }
+    markStart("text");
+    await waitGate("text");
+    return ok();
+  };
+  const listen = async () => {
+    markStart("external");
+    await waitGate("external");
+    return { segments: [{ text: "일정 보여줘", no_speech_prob: 0.1, avg_logprob: -0.2 }] };
+  };
+
+  await withServer({ run, listen }, async (post, _logs, base) => {
+    const waitUntil = async (fn) => {
+      for (let i = 0; i < 100 && !fn(); i++) await new Promise((r) => setTimeout(r, 5));
+      assert.ok(fn(), "expected condition to become true");
+    };
+
+    // 1) text 레인 2개를 모두 채우면 3번째 text 요청은 429 busy
+    const t1 = post("/organize", MEMO);
+    const t2 = post("/organize", MEMO);
+    await waitUntil(() => started.filter((s) => s === "text").length === 2);
+    assert.equal((await post("/organize", MEMO)).status, 429);
+
+    // 2) 같은 시점에 image 레인(스크린샷 + 포트폴리오 이미지)과 external 레인(/transcribe)은 막히지 않고 동시 실행된다
+    const s1 = post("/screenshots/classify", { images: [JPEG] });
+    const pImg = post("/portfolio/parse", { image: JPEG });
+    const ext1 = post("/transcribe", { audio: fakeWavBase64() });
+    await waitUntil(() => ["shot", "portfolio-img", "external"].every((k) => started.includes(k)));
+
+    // image 레인 2/2 가 모두 찼으므로 추가 image 요청은 429 busy
+    assert.equal((await post("/portfolio/parse", { image: JPEG })).status, 429);
+
+    // /health 에 레인별 실행 중 수가 정확히 보인다
+    const live = await (await fetch(`${base}/health`)).json();
+    assert.deepEqual(live.lanes, { text: 2, image: 2, external: 1 });
+
+    // 모두 완료하면 0 으로 돌아간다
+    while (gates.length) gates.shift().resolve();
+    const responses = await Promise.all([t1, t2, s1, pImg, ext1]);
+    for (const r of responses) assert.equal(r.status, 200);
+    assert.deepEqual((await (await fetch(`${base}/health`)).json()).lanes, { text: 0, image: 0, external: 0 });
+  });
+});
+
+test("태스크 레지스트리 확장: 새 라우트 1개 등록만으로 인증·한도·에이전트 선택·/health·로그가 자동 적용된다", async () => {
+  const picker = createAgentPicker({
+    fetchFn: async () =>
+      Response.json({
+        agy_availability: { state: "alive", available_for_llm: true },
+        quotas: {
+          claude: { measured_at: "2027-01-01T11:50:00.000Z", groups: [{ name: null, five_hour: { used_pct: 90, resets_at: "2027-01-01T14:00:00.000Z" }, weekly: null }] },
+          agy: { measured_at: "2027-01-01T11:50:00.000Z", groups: [{ name: "Gemini", five_hour: { used_pct: 10, resets_at: "2027-01-01T14:00:00.000Z" }, weekly: null }] },
+        },
+      }),
+    now: () => Date.parse("2027-01-01T12:00:00.000Z"),
+  });
+  await picker.refresh();
+  assert.equal(picker.current(), "agy");
+
+  const used = [];
+  const customRoute = {
+    path: "/custom/judge",
+    lane: "image",
+    perHour: 2,
+    maxBody: 256,
+    supportsAgy: false,
+    task: { system: "judge", schema: "{}" },
+    parse: (body) => (typeof body?.secret === "string" && body.secret.trim() ? { secret: body.secret.trim() } : null),
+    finish: (v) => (typeof v?.pass === "boolean" ? { pass: v.pass } : null),
+  };
+
+  await withServer(
+    {
+      picker,
+      routes: [...DEFAULT_ROUTES, customRoute],
+      runners: {
+        agy: async () => {
+          used.push("agy");
+          return { pass: true };
+        },
+        claude: async () => {
+          used.push("claude");
+          return { pass: true };
+        },
+      },
+    },
+    async (post, logs, base) => {
+      const health = await (await fetch(`${base}/health`)).json();
+      assert.ok(health.routes.includes("/custom/judge"));
+
+      // 인증·maxBody·perHour·supportsAgy=false 모두 공통 파이프라인으로 적용
+      const { "Tailscale-User-Login": _, ...anonymous } = HEADERS;
+      assert.equal((await post("/custom/judge", { secret: "비밀값" }, anonymous)).status, 403);
+      assert.equal((await post("/custom/judge", { secret: "a".repeat(300) })).status, 413);
+      assert.equal((await post("/custom/judge", { secret: "비밀값1" })).status, 200);
+      assert.equal((await post("/custom/judge", { secret: "비밀값2" })).status, 200);
+      assert.equal((await post("/custom/judge", { secret: "비밀값3" })).status, 429);
+      assert.deepEqual(used, ["claude", "claude"]);
+      assert.ok(logs.some((l) => l.startsWith("/custom/judge 200 ")));
+      assert.ok(!/비밀값/.test(logs.join("\n")));
+    },
+  );
 });
