@@ -44,6 +44,7 @@ powershell -ExecutionPolicy Bypass -File host\install-watchdog.ps1 # 5분마다 
 - `POST /transcribe` 는 `glaudebot/not-a-voice` 의 음성 명령 받아쓰기예요 (시간당 60번, 20초까지). 녹음을 Groq(`whisper-large-v3`, 한도를 넘으면 `whisper-large-v3-turbo`)로 보내 글자만 돌려줘요. 키는 `%USERPROFILE%\.we-are-not-a-team\groq.env` 의 `GROQ_API_KEY` 를 부를 때마다 읽어요 (`transcribe.mjs`)
 - `POST /voice` 는 `not-a-voice` 의 음성 명령 실행이에요 (시간당 60번, `voice.mjs`). 받아쓴 말을 Claude 가 일정·할 일·알람 동작 하나로 바꾸고, 서버가 검사한 뒤 디스패처 프록시(`127.0.0.1:3101/room`)를 거쳐 방 앱의 그 세 API 와 음성 요청함만 불러요
   - 추가와 조회는 바로 해요. 수정·삭제·완료·켜고 끄기·건너뛰기는 방 앱의 음성 요청함(`/api/voice-requests`)에 쌓기만 하고, 사용자가 방 앱 사이드탭 Voice 에서 골라 실행해요. 추가한 것의 `취소`는 `POST /voice/act` 예요
+  - "채팅방에 ~라고 보내 줘", "클로드한테 ~ 물어봐 줘"는 방 앱의 `/api/voice-messages` 로 기본 방에 바로 올려요. 사용자 이름과 `음성` 표시가 붙고, 질문·메모로만 쓰여서 개발 지시나 승인이 되지 않아요 (#8033)
   - 데스크톱 조작("유튜브 멈춰줘", "크롬 열어줘")은 노트북이 `glaudebot/not-a-remote` 의 데스크톱 프로그램(Tailscale 8446)에 직접 보내요 (`pc.mjs`). 재생·볼륨·열기·모니터 끄기·잠금은 바로 하고, 절전·재시작·끄기는 폰에서 1분 안에 `실행`을 눌러야 해요. "컴퓨터 켜줘"는 `/wake` 와 같은 신호만 보내요
   - 처음 한 번 등록해야 해요: 데스크톱 트레이 메뉴에서 등록 코드를 띄우고 5분 안에 노트북에서 `node host\memo-ai\pair-pc.mjs` 를 실행해 넣어요. 열쇠는 `%USERPROFILE%\.we-are-not-a-team\pc-remote.json` 에만 있고, 데스크톱 트레이 메뉴에서 등록을 지우면 못 써요. 데스크톱의 프로그램·폴더 이름과 볼륨은 해석할 때 Claude 나 Agy 로 보내요
   - `취소` 번호표는 메모리에만 30분 두고, 그 사이 대상이 바뀌었으면 실행하지 않아요. 같은 요청 번호가 다시 와도 한 번만 넣어요

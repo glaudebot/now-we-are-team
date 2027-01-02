@@ -30,3 +30,4 @@
 - 2027-01-02 음성 명령의 수정·삭제를 폰 확인 대신 방 앱 음성 요청함(`/api/voice-requests`)에 쌓기로 변경 (새 키 없음) (#7644)
 - 2027-01-02 음성 명령으로 데스크톱 조작 추가 (노트북을 not-a-remote 에 기기로 등록해 Tailscale 8446 으로 전송, 열쇠는 PC 파일 `pc-remote.json`) (#7701)
 - 2027-01-02 메모 AI 서버에 포트폴리오 캡처·글 읽기(`POST /portfolio/parse`, 글은 Claude·Agy·이미지는 Claude)와 스크린샷 분류(`POST /screenshots/classify`, Claude Haiku) 추가 (#7954, #7955)
+- 2027-01-02 음성 명령으로 채팅방에 메시지 보내기 추가 (방 앱 `/api/voice-messages`, 새 키 없음, 질문·메모 전용) (#8033)
