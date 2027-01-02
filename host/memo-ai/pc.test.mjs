@@ -157,6 +157,13 @@ test("등록: 열쇠를 파일에만 두고, 다시 등록해도 같은 기기�
     assert.equal((await loadPc(file)).token, "t2");
     assert.ok(!(await readFile(file, "utf8")).includes("654321"));
     await assert.rejects(pairPc("https://evil.example:8446", "123456", { file, fetchFn }), Refused);
+    // 읽을 때 버려질 열쇠는 저장하지 않고, 쓰던 등록을 남긴다.
+    for (const token of ["", "a b", "a\nb", 1, null]) {
+      await assert.rejects(pairPc(TARGET.url, "123456", { file, fetchFn: async () => json({ token, name: "PC" }) }), /이해할 수 없는/);
+    }
+    // 등록하는 중의 거절에는 "등록 명령을 실행해 주세요"라고 하지 않는다.
+    await assert.rejects(pairPc(TARGET.url, "123456", { file, fetchFn: async () => json({ error: "x" }, 401) }), /등록을 받아 주지 않았어요/);
+    assert.equal((await loadPc(file)).token, "t2");
   } finally {
     await rm(dir, { recursive: true });
   }

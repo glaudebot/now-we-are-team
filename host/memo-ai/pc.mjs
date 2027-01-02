@@ -28,6 +28,7 @@ const LABELS = {
 };
 
 const NOT_PAIRED = "데스크톱에 노트북이 등록돼 있지 않아요. 노트북에서 등록 명령을 실행해 주세요.";
+const PAIR_REFUSED = "데스크톱이 등록을 받아 주지 않았어요. 데스크톱에서 등록 창을 다시 열고 새 코드로 해 주세요.";
 
 export const PC_COMMAND = {
   system: [
@@ -43,11 +44,14 @@ export function isPcUrl(url) {
   return typeof url === "string" && (/^https:\/\/[a-z0-9-]+(\.[a-z0-9-]+)*\.ts\.net:8446$/.test(url) || /^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(url));
 }
 
+/** 저장할 때와 읽을 때 같은 형식만 받는다. */
+const isToken = (token) => typeof token === "string" && /^[\w-]+$/.test(token);
+
 /** {url, id, token}. 등록하지 않았거나 파일이 이상하면 null */
 export async function loadPc(file = PC_FILE) {
   try {
     const pc = JSON.parse(await readFile(file, "utf8"));
-    return isPcUrl(pc?.url) && typeof pc.token === "string" && /^[\w-]+$/.test(pc.token) ? pc : null;
+    return isPcUrl(pc?.url) && isToken(pc.token) ? pc : null;
   } catch {
     return null;
   }
@@ -76,7 +80,7 @@ export async function callPc(pc, path, { body, timeoutMs = STATUS_TIMEOUT_MS, si
     throw new Refused(body ? "데스크톱의 답을 받지 못했어요. 실행됐는지 데스크톱에서 확인해 주세요." : "데스크톱이 꺼져 있거나 연결되지 않아요.");
   }
   if (res.ok && value && typeof value === "object") return value;
-  if (res.status === 401) throw new Refused(NOT_PAIRED);
+  if (res.status === 401) throw new Refused(pc.token ? NOT_PAIRED : PAIR_REFUSED);
   const reason = typeof value?.error === "string" ? value.error.replace(/\s+/g, " ").trim().slice(0, 200) : "";
   if (reason) throw new Refused(Number.isInteger(value.step) && value.step > 1 ? `${value.step}번째에서 멈췄어요. ${reason}` : reason);
   // Tailscale 은 받았는데 뒤의 리모컨 프로그램이 없다.
@@ -89,7 +93,7 @@ export async function pairPc(url, code, { file = PC_FILE, fetchFn = fetch } = {}
   if (!isPcUrl(url)) throw new Refused("데스크톱 주소가 맞지 않아요.");
   const id = (await loadPc(file))?.id ?? randomUUID();
   const { token, name } = await callPc({ url }, "/pair", { body: { id, name: DEVICE, code }, timeoutMs: 40_000, fetchFn });
-  if (typeof token !== "string" || !token) throw new Refused("데스크톱이 이해할 수 없는 답을 보냈어요.");
+  if (!isToken(token)) throw new Refused("데스크톱이 이해할 수 없는 답을 보냈어요.");
   await mkdir(dirname(file), { recursive: true });
   await writeFile(`${file}.tmp`, JSON.stringify({ url, id, token }), { mode: 0o600 });
   await rename(`${file}.tmp`, file);

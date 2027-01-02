@@ -973,3 +973,24 @@ test("makeClaudeRunner: 실패하면 출력에서 찾은 원인을 함께 돌려
   assert.equal(r.code, 1);
   assert.match(r.reason, /붐벼요/);
 });
+
+test("/health: 실행 중 커밋 SHA 와 pid 를 고정해 돌려준다", async () => {
+  const sha = "1234567890abcdef1234567890abcdef12345678";
+  const { server } = createDispatcher({
+    secret: SECRET,
+    agentKey: KEY,
+    roomApiBase: "http://127.0.0.1:1",
+    commit: sha,
+    pid: 9876,
+    runJob: async () => ({ code: 0 }),
+  });
+  const base = await listen(server);
+  try {
+    const h = await (await fetch(`${base}/health`)).json();
+    assert.equal(h.ok, true);
+    assert.equal(h.commit, sha);
+    assert.equal(h.pid, 9876);
+  } finally {
+    server.close();
+  }
+});

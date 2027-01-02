@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createAgentPicker } from "./agent-picker.mjs";
-import { createMemoAi, PER_HOUR } from "./server.mjs";
+import { createMemoAi, PER_HOUR, readRepoCommit } from "./server.mjs";
 
 const OWNER = "me@example.com";
 const HEADERS = { "Content-Type": "application/json", "Tailscale-User-Login": OWNER };
@@ -161,10 +161,13 @@ test("에이전트 선택·한도 폴백·/health 상태 노출", async () => {
     },
   };
 
-  await withServer({ picker, runners }, async (post, logs, base) => {
-    // /health 에 현재 activeAgent·checkedAt 만 노출
+  const sampleCommit = "a".repeat(40);
+  await withServer({ picker, runners, commit: sampleCommit, pid: 4321 }, async (post, logs, base) => {
+    // /health 에 commit·pid·activeAgent·checkedAt 노출
     assert.deepEqual(await (await fetch(`${base}/health`)).json(), {
       ok: true,
+      commit: sampleCommit,
+      pid: 4321,
       activeAgent: "agy",
       checkedAt: "2027-01-01T12:00:00.000Z",
     });
@@ -197,4 +200,25 @@ test("에이전트 선택·한도 폴백·/health 상태 노출", async () => {
     assert.deepEqual(used, ["agy", "agy", "claude", "agy", "agy", "claude", "claude"]);
     assert.ok(!/비밀이야기|치과/.test(logs.join("\n")));
   });
+});
+
+test("readRepoCommit: 환경변수 우선, 없으면 git HEAD, 실패하면 null", () => {
+  const sha = "AbCd".repeat(10);
+  assert.equal(readRepoCommit("/unused", { env: { MEMO_AI_COMMIT_SHA: sha } }), sha.toLowerCase());
+  assert.equal(
+    readRepoCommit("/repo", {
+      env: {},
+      execFileSyncFn: () => Buffer.from(`${sha}\n`),
+    }),
+    sha.toLowerCase(),
+  );
+  assert.equal(
+    readRepoCommit("/repo", {
+      env: {},
+      execFileSyncFn: () => {
+        throw new Error("no git");
+      },
+    }),
+    null,
+  );
 });

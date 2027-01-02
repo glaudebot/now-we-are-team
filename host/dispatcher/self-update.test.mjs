@@ -22,6 +22,16 @@ test("makeHostShaReaders: main 이면 SHA 를 읽는다", async () => {
   assert.equal(await r.getRemoteSha(), SHA);
 });
 
+test("makeHostShaReaders: runningCommit 이 주어지면 디스크 HEAD 와 무관하게 실행 커밋을 돌려준다", async () => {
+  const running = "b".repeat(40);
+  const gitFn = async (_d, args) => {
+    if (args[1] === "--abbrev-ref") return { ok: true, out: "main" };
+    return { ok: true, out: SHA };
+  };
+  const r = makeHostShaReaders({ repoDir: "x", runningCommit: running, gitFn });
+  assert.equal(await r.getLocalSha(), running);
+});
+
 test("buildRelaunchScript · buildWaiterCode: WMI 창숨김(ShowWindow=0)과 JSON 안전 대기자 코드를 만든다", () => {
   const nodeBin = "C:\\Program Files\\n'ode\\node.exe";
   const serverPath = "C:\\a b\\server'1.mjs";
