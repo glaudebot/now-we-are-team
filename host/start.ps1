@@ -7,6 +7,7 @@ param(
   [switch]$SkipMemoAi
 )
 $ErrorActionPreference = "Stop"
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $LogDir = Join-Path $PSScriptRoot "logs"
 New-Item -ItemType Directory -Force $LogDir | Out-Null
 $Log = Join-Path $LogDir "room.log"
