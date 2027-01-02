@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { resolveLane } from "./lanes.mjs";
 import { buildRoutes, DEFAULT_ROUTES, defineRoute } from "./routes.mjs";
 
-test("DEFAULT_ROUTES: 기본 라우트 9개·레인·supportsAgy·시간당 한도가 정확히 등록된다", () => {
+test("DEFAULT_ROUTES: 기본 라우트 12개·레인·supportsAgy·시간당 한도가 정확히 등록된다", () => {
   const reg = buildRoutes(DEFAULT_ROUTES);
   assert.deepEqual(reg.paths, [
     "/organize",
@@ -11,6 +11,9 @@ test("DEFAULT_ROUTES: 기본 라우트 9개·레인·supportsAgy·시간당 한�
     "/command",
     "/portfolio/parse",
     "/screenshots/classify",
+    "/calendar/parse",
+    "/calendar/command",
+    "/alarms/judge",
     "/transcribe",
     "/voice",
     "/voice/act",
@@ -22,13 +25,23 @@ test("DEFAULT_ROUTES: 기본 라우트 9개·레인·supportsAgy·시간당 한�
     "/command": 60,
     "/portfolio/parse": 60,
     "/screenshots/classify": 300,
+    "/calendar/parse": 60,
+    "/calendar/command": 60,
+    "/alarms/judge": 60,
     "/transcribe": 60,
     "/voice": 60,
   });
 
-  // /portfolio/parse 는 글이면 text, 이미지면 image 레인
+  // /portfolio/parse·/calendar/parse 는 글이면 text, 이미지면 image 레인
   assert.equal(resolveLane(reg.map["/portfolio/parse"].lane, { text: "삼성전자" }), "text");
   assert.equal(resolveLane(reg.map["/portfolio/parse"].lane, { image: { mediaType: "image/jpeg", data: "/9j/" } }), "image");
+  assert.equal(resolveLane(reg.map["/calendar/parse"].lane, { text: "내일 치과" }), "text");
+  assert.equal(resolveLane(reg.map["/calendar/parse"].lane, { text: "", image: { mediaType: "image/jpeg", data: "/9j/" } }), "image");
+  assert.equal(reg.map["/calendar/command"].lane, "text");
+  assert.equal(reg.map["/calendar/command"].task.supportsAgy, true);
+  assert.equal(reg.map["/alarms/judge"].lane, "image");
+  assert.equal(reg.map["/alarms/judge"].maxRunning, 1);
+  assert.equal(reg.map["/alarms/judge"].task.supportsAgy, false);
   assert.equal(reg.map["/screenshots/classify"].lane, "image");
   assert.equal(reg.map["/screenshots/classify"].task.supportsAgy, false);
   assert.equal(reg.map["/transcribe"].lane, "external");

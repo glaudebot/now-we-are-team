@@ -176,6 +176,9 @@ test("에이전트 선택·한도 폴백·/health 상태 노출", async () => {
         "/command",
         "/portfolio/parse",
         "/screenshots/classify",
+        "/calendar/parse",
+        "/calendar/command",
+        "/alarms/judge",
         "/transcribe",
         "/voice",
         "/voice/act",
@@ -459,4 +462,92 @@ test("태스크 레지스트리 확장: 새 라우트 1개 등록만으로 인�
       assert.ok(!/비밀값/.test(logs.join("\n")));
     },
   );
+});
+
+test("/calendar/parse·/calendar/command·/alarms/judge: 에이전트 선택·동적 KST 날짜·동시 1개 제한·로그 차단", async () => {
+  const JPEG = { mediaType: "image/jpeg", data: "/9j/4AAQ" };
+  const fixedNow = Date.parse("2026-12-21T16:00:00.000Z"); // KST 2026-12-22
+  const picker = createAgentPicker({
+    fetchFn: async () =>
+      Response.json({
+        agy_availability: { state: "alive", available_for_llm: true },
+        quotas: {
+          claude: { measured_at: "2026-12-21T15:50:00.000Z", groups: [{ name: null, five_hour: { used_pct: 90, resets_at: "2026-12-21T19:00:00.000Z" }, weekly: null }] },
+          agy: { measured_at: "2026-12-21T15:50:00.000Z", groups: [{ name: "Gemini", five_hour: { used_pct: 10, resets_at: "2026-12-21T19:00:00.000Z" }, weekly: null }] },
+        },
+      }),
+    now: () => fixedNow,
+  });
+  await picker.refresh();
+  assert.equal(picker.current(), "agy");
+
+  const calls = [];
+  let releaseJudge;
+  const judgeBlocked = new Promise((r) => (releaseJudge = r));
+  let judgeStarted;
+  const waitJudgeStart = new Promise((r) => (judgeStarted = r));
+
+  const runners = {
+    agy: async (task, input) => {
+      calls.push({ agent: "agy", hasKstDate: task.system.includes("2026. 12. 22."), hasImage: Boolean(input.image) });
+      if (input.events) {
+        return {
+          changes: [{ ref: 0, delete: false, title: "치과", start: "2026-12-29", end: "2026-12-29", startTime: "19:00", endTime: "20:00" }],
+          message: "",
+        };
+      }
+      return { found: true, title: "치과", start: "2026-12-23", end: "2026-12-23", startTime: "15:00", endTime: "", note: "" };
+    },
+    claude: async (task, input) => {
+      calls.push({ agent: "claude", hasKstDate: task.system.includes("2026. 12. 22."), hasImage: Boolean(input.image) });
+      if (input.text?.startsWith("찍어야 할 대상:")) {
+        judgeStarted();
+        await judgeBlocked;
+        return { pass: true, reason: "세면대가 잘 보여요." };
+      }
+      return { found: false, title: "", start: "", end: "", startTime: "", endTime: "", note: "" };
+    },
+  };
+
+  const ev = { title: "비밀치과", start: "2026-12-28", end: "2026-12-28", startTime: "19:00", endTime: "20:00", repeat: "NONE" };
+  await withServer({ picker, runners, now: () => fixedNow }, async (post, logs) => {
+    const { "Tailscale-User-Login": _, ...anonymous } = HEADERS;
+    assert.equal((await post("/calendar/parse", { text: "내일 치과" }, anonymous)).status, 403);
+    assert.equal((await post("/calendar/command", { text: "옮겨", events: [ev] }, anonymous)).status, 403);
+    assert.equal((await post("/alarms/judge", { target: "세면대", image: JPEG }, anonymous)).status, 403);
+
+    // 1) /calendar/parse 글만 → agy 실행 + KST 날짜 주입
+    const parseTextRes = await post("/calendar/parse", { text: "비밀예약 내일 3시 치과" });
+    assert.equal(parseTextRes.status, 200);
+    assert.deepEqual(await parseTextRes.json(), {
+      event: { title: "치과", start: "2026-12-23", end: "2026-12-23", startTime: "15:00", endTime: "16:00", note: "" },
+    });
+
+    // 2) /calendar/parse 이미지 → claude 전용, found=false 는 200 { event: null }
+    const parseImgRes = await post("/calendar/parse", { text: "", image: JPEG });
+    assert.equal(parseImgRes.status, 200);
+    assert.deepEqual(await parseImgRes.json(), { event: null });
+
+    // 3) /calendar/command → agy 실행 + KST 날짜 주입
+    const cmdRes = await post("/calendar/command", { text: "비밀치과 하루 미뤄", events: [ev] });
+    assert.equal(cmdRes.status, 200);
+    assert.equal((await cmdRes.json()).changes[0].start, "2026-12-29");
+
+    // 4) /alarms/judge → claude 전용, 라우트 동시 1개 제한
+    const j1 = post("/alarms/judge", { target: "비밀세면대", image: JPEG });
+    await waitJudgeStart;
+    assert.equal((await post("/alarms/judge", { target: "세면대", image: JPEG })).status, 429);
+    releaseJudge();
+    const j1Res = await j1;
+    assert.equal(j1Res.status, 200);
+    assert.deepEqual(await j1Res.json(), { pass: true, reason: "세면대가 잘 보여요." });
+
+    assert.deepEqual(calls, [
+      { agent: "agy", hasKstDate: true, hasImage: false },
+      { agent: "claude", hasKstDate: true, hasImage: true },
+      { agent: "agy", hasKstDate: true, hasImage: false },
+      { agent: "claude", hasKstDate: false, hasImage: true },
+    ]);
+    assert.ok(!/비밀예약|비밀치과|비밀세면대|\/9j\//.test(logs.join("\n")));
+  });
 });
