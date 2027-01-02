@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { isQuotaText, quotaError, TIMEOUT_MS, timeoutError } from "./claude.mjs";
+import { inputImages, isQuotaText, quotaError, TIMEOUT_MS, timeoutError } from "./claude.mjs";
 
 export const DEFAULT_AGY_MODEL = "gemini-4-neon-low";
 export const AGY_AGENT_NAME = "memo-ai-notools";
@@ -271,6 +271,7 @@ export function runAgy(
   } = {},
 ) {
   if (!bin) return Promise.reject(new Error("agy not found"));
+  if (inputImages(input)) return Promise.reject(new Error("agy does not support image input"));
   const prepared = prepareAgySchema(task.schema);
   const cwd = workspaceDir ?? ensureAgyWorkspace();
   const logFile = join(tmpdir(), `memo-ai-agy-${randomUUID()}.log`);
@@ -281,7 +282,7 @@ export function runAgy(
       cwd,
       env,
       windowsHide: true,
-      timeout: TIMEOUT_MS,
+      timeout: task.timeoutMs ?? TIMEOUT_MS,
       signal,
       stdio: ["pipe", "pipe", "pipe"],
     });

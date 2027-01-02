@@ -7,7 +7,7 @@
 | 방 앱 | `glaudebot/we-are-not-a-team` main, `next start -H 127.0.0.1 -p 3100` |
 | 공개 주소 | Tailscale Funnel (`tailscale funnel --bg 3100`) |
 | 디스패처 | `host/dispatcher/server.mjs` (Node 내장만, 127.0.0.1:3101) → Claude Code CLI `claude -p` |
-| 메모 AI | `host/memo-ai/server.mjs` (Node 내장만, 127.0.0.1:3103) → `claude -p` (`/organize`·`/ask`·`/command`·`/voice`) · Groq 받아쓰기 (`/transcribe`, Claude 미호출) 및 Wake-on-LAN (`/wake`, Claude 미호출). Tailscale Serve `:8444` (tailnet 안에서만) |
+| 메모 AI | `host/memo-ai/server.mjs` (Node 내장만, 127.0.0.1:3103) → `claude -p`·`agy` (`/organize`·`/ask`·`/command`·`/voice`·`/portfolio/parse`) · `claude -p` 이미지 전용 (`/portfolio/parse` 캡처·`/screenshots/classify` Haiku) · Groq 받아쓰기 (`/transcribe`, AI 미호출) 및 Wake-on-LAN (`/wake`, AI 미호출). Tailscale Serve `:8444` (tailnet 안에서만) |
 | Agy 깨움 | 디스패처 `/fire {agent:"agy"}` → 워커 `127.0.0.1:3102/wake` (M1-3). 워커 하트비트 5분, 예비 폴링 인박스 10분·옵시디언 1시간 |
 | 자동 시작 | 작업 스케줄러 로그온 트리거 `nwat-room` |
 | 자동 복구 | 작업 스케줄러 `nwat-watchdog` 5분마다 `host/watchdog.ps1` |
@@ -29,3 +29,4 @@
 - 2027-01-01 메모 AI 서버에 음성 명령 실행 `POST /voice`·`/voice/act` 추가 (Claude 해석 → 디스패처 프록시 → 방 앱 일정·할 일·알람 API, 새 키 없음). not-a-voice 0.3.0 용 (#7495)
 - 2027-01-02 음성 명령의 수정·삭제를 폰 확인 대신 방 앱 음성 요청함(`/api/voice-requests`)에 쌓기로 변경 (새 키 없음) (#7644)
 - 2027-01-02 음성 명령으로 데스크톱 조작 추가 (노트북을 not-a-remote 에 기기로 등록해 Tailscale 8446 으로 전송, 열쇠는 PC 파일 `pc-remote.json`) (#7701)
+- 2027-01-02 메모 AI 서버에 포트폴리오 캡처·글 읽기(`POST /portfolio/parse`, 글은 Claude·Agy·이미지는 Claude)와 스크린샷 분류(`POST /screenshots/classify`, Claude Haiku) 추가 (#7954, #7955)

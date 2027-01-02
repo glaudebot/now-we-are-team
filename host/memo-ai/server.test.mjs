@@ -222,3 +222,94 @@ test("readRepoCommit: 환경변수 우선, 없으면 git HEAD, 실패하면 null
     null,
   );
 });
+
+test("/portfolio/parse 와 /screenshots/classify: 인증·크기·라우트별 동시성·에이전트 선택·로그 차단", async () => {
+  const JPEG = { mediaType: "image/jpeg", data: "/9j/4AAQ" };
+  const picker = createAgentPicker({
+    fetchFn: async () =>
+      Response.json({
+        agy_availability: { state: "alive", available_for_llm: true },
+        quotas: {
+          claude: { measured_at: "2027-01-01T11:50:00.000Z", groups: [{ name: null, five_hour: { used_pct: 90, resets_at: "2027-01-01T14:00:00.000Z" }, weekly: null }] },
+          agy: { measured_at: "2027-01-01T11:50:00.000Z", groups: [{ name: "Gemini", five_hour: { used_pct: 10, resets_at: "2027-01-01T14:00:00.000Z" }, weekly: null }] },
+        },
+      }),
+    now: () => Date.parse("2027-01-01T12:00:00.000Z"),
+  });
+  await picker.refresh();
+  assert.equal(picker.current(), "agy");
+
+  const calls = [];
+  let releaseShot;
+  const shotBlocked = new Promise((r) => (releaseShot = r));
+  let shotStarted;
+  const waitShotStart = new Promise((r) => (shotStarted = r));
+
+  const runners = {
+    agy: async (task, input) => {
+      calls.push({ agent: "agy", hasImage: Boolean(input.image || input.images) });
+      return {
+        broker: "키움증권",
+        assets: [{ kind: "buy", market: "KR", name: "삼성전자", symbol: "005930", currency: "KRW", quantity: "10", average: "", price: "71,000", cost: "", value: "", profit: "" }],
+      };
+    },
+    claude: async (task, input) => {
+      calls.push({ agent: "claude", model: task.model ?? "sonnet", hasImage: Boolean(input.image || input.images) });
+      if (input.images) {
+        shotStarted();
+        await shotBlocked;
+        return { photos: [{ number: 1, kind: "receipt" }, { number: 2, kind: "chat" }] };
+      }
+      return { broker: "토스증권", assets: [] };
+    },
+  };
+
+  await withServer({ picker, runners }, async (post, logs) => {
+    // 인증 없는 요청은 403
+    const { "Tailscale-User-Login": _, ...anonymous } = HEADERS;
+    assert.equal((await post("/portfolio/parse", { text: "삼성전자 10주" }, anonymous)).status, 403);
+    assert.equal((await post("/screenshots/classify", { images: [JPEG] }, anonymous)).status, 403);
+
+    // 1) /portfolio/parse 글만 → activeAgent(agy) 실행
+    const textRes = await post("/portfolio/parse", { text: "비밀계좌 삼성전자 10주 71000원 매수" });
+    assert.equal(textRes.status, 200);
+    const textBody = await textRes.json();
+    assert.equal(textBody.broker, "키움증권");
+    assert.equal(textBody.assets[0].price, "71000");
+
+    // 2) /portfolio/parse 이미지 포함 → activeAgent 가 agy 여도 claude 로만 실행
+    const imgRes = await post("/portfolio/parse", { image: JPEG });
+    assert.equal(imgRes.status, 200);
+    assert.deepEqual(await imgRes.json(), { broker: "토스증권", assets: [] });
+
+    // 3) 400·413 입력 검사
+    assert.equal((await post("/portfolio/parse", { text: " " })).status, 400);
+    assert.equal((await post("/portfolio/parse", { text: "가".repeat(4001) })).status, 413);
+    assert.equal((await post("/screenshots/classify", { images: [] })).status, 400);
+    assert.equal((await post("/screenshots/classify", { images: Array(11).fill(JPEG) })).status, 413);
+
+    // 4) /screenshots/classify 는 2MB 넘는 본문도 허용(6.2MB까지)하고, 동시 실행은 1개로 제한하되 다른 라우트 1자리는 남긴다
+    const bigShot = { mediaType: "image/jpeg", data: `/9j/${"A".repeat(400_000)}` };
+    const shot1 = post("/screenshots/classify", { images: [bigShot, bigShot, bigShot, bigShot, bigShot, bigShot] });
+    await waitShotStart;
+    // 같은 라우트 두 번째 요청은 429 busy
+    const shot2 = await post("/screenshots/classify", { images: [JPEG] });
+    assert.equal(shot2.status, 429);
+    assert.deepEqual(await shot2.json(), { error: "busy" });
+    // 다른 라우트(/portfolio/parse)는 남은 1자리로 처리 가능
+    const parallel = await post("/portfolio/parse", { text: "카카오 5주" });
+    assert.equal(parallel.status, 200);
+    releaseShot();
+    const shot1Res = await shot1;
+    assert.equal(shot1Res.status, 200);
+    assert.deepEqual(await shot1Res.json(), { kinds: ["receipt", "chat", null, null, null, null] });
+
+    assert.deepEqual(calls, [
+      { agent: "agy", hasImage: false },
+      { agent: "claude", model: "sonnet", hasImage: true },
+      { agent: "claude", model: "haiku", hasImage: true },
+      { agent: "agy", hasImage: false },
+    ]);
+    assert.ok(!/비밀계좌|삼성전자|\/9j\//.test(logs.join("\n")));
+  });
+});

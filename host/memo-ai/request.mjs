@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 
-const MAX_BODY = 2_000_000;
+export const MAX_BODY = 2_000_000;
 /** 앱이 보내는 한도(메모 10만 자)보다 조금 넉넉하게 */
 const MAX_CHARS = 110_000;
 
@@ -18,6 +18,16 @@ export class HttpError extends Error {
 export class Refused extends Error {}
 
 const text = (v) => typeof v === "string";
+
+/** 앱이 보낸 이미지 값을 확인한다. 형식 표시와 실제 첫 바이트가 맞는 JPEG·PNG 만 받는다. */
+export function asImage(value) {
+  if (!value || typeof value !== "object") return null;
+  const { mediaType, data } = value;
+  if (mediaType !== "image/jpeg" && mediaType !== "image/png") return null;
+  if (typeof data !== "string" || data.length === 0 || data.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) return null;
+  if (!data.startsWith(mediaType === "image/jpeg" ? "/9j/" : "iVBORw0KGgo")) return null;
+  return { mediaType, data };
+}
 
 /** 요청 값을 확인하고 모델에 넘길 것만 골라 담는다. 틀리면 null */
 export function parseInput(path, body) {
@@ -52,12 +62,14 @@ export function tailscaleOwner() {
   });
 }
 
-export async function readJson(req) {
+export async function readJson(req, maxBody = MAX_BODY) {
+  const declared = Number(req.headers?.["content-length"] ?? 0);
+  if (Number.isFinite(declared) && declared > maxBody) throw new HttpError(413, "too_large");
   const chunks = [];
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > MAX_BODY) throw new HttpError(413, "too_large");
+    if (size > maxBody) throw new HttpError(413, "too_large");
     chunks.push(chunk);
   }
   try {

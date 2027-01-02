@@ -2,7 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { ORGANIZE, claudeArgs, cliEnv, isQuotaText, runClaude, toAnswer, toOrganized } from "./claude.mjs";
+import { ORGANIZE, claudeArgs, claudeImageMessage, cliEnv, isQuotaText, runClaude, toAnswer, toOrganized } from "./claude.mjs";
+import { PORTFOLIO_PARSE } from "./portfolio.mjs";
+import { SCREENSHOT_CLASSIFY } from "./screenshots.mjs";
 import { ownerFrom, parseInput } from "./request.mjs";
 
 const OWNER = "me@example.com";
@@ -73,4 +75,49 @@ test("Claude 한도 오류 판별: 원문은 오류 메시지에 남기지 않�
   await new Promise((r) => setImmediate(r));
   timeoutChild.emit("close", null);
   await assert.rejects(timeoutPending, (err) => err.timeout === true && err.message === "claude exit timeout");
+});
+
+test("CLI 이미지 입력: stream-json·모델 지정·여러 장 번호 매기기", async () => {
+  const image = { mediaType: "image/jpeg", data: "/9j/4AAQ" };
+  const content = (line) => JSON.parse(line).message.content;
+  assert.deepEqual(
+    content(claudeImageMessage([image, image], "", "분류")).map((c) => c.text ?? c.type),
+    ["사진 1", "image", "사진 2", "image", "분류"],
+  );
+  assert.deepEqual(
+    content(claudeImageMessage(image, "", "옮겨줘")).map((c) => c.text ?? c.type),
+    ["image", "옮겨줘"],
+  );
+
+  // /screenshots/classify 는 haiku + stream-json 으로 실행한다.
+  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+  let call;
+  const spawnFn = (bin, args, options) => ((call = { bin, args, options }), child);
+  const pending = runClaude(SCREENSHOT_CLASSIFY, { images: [image, image] }, undefined, { bin: "claude", spawnFn });
+  child.stdout.write(JSON.stringify({ type: "system", subtype: "init" }) + "\n");
+  child.stdout.write(JSON.stringify({ type: "result", structured_output: { photos: [{ number: 1, kind: "chat" }] } }) + "\n");
+  await new Promise((r) => setImmediate(r));
+  child.emit("close", 0);
+  assert.deepEqual(await pending, { photos: [{ number: 1, kind: "chat" }] });
+  assert.equal(call.args[call.args.indexOf("--model") + 1], "haiku");
+  assert.equal(call.args[call.args.indexOf("--input-format") + 1], "stream-json");
+  assert.equal(call.args[call.args.indexOf("--output-format") + 1], "stream-json");
+  assert.ok(call.args.includes("--verbose"));
+  assert.equal(call.options.timeout, 60_000);
+  const sent = JSON.parse(child.stdin.read().toString());
+  assert.equal(sent.type, "user");
+  assert.equal(sent.message.content[1].source.data, "/9j/4AAQ");
+
+  // /portfolio/parse 에 한 장 이미지를 넣으면 sonnet + stream-json 으로 실행한다.
+  const child2 = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+  let call2;
+  const pending2 = runClaude(PORTFOLIO_PARSE, { text: "", image }, undefined, {
+    bin: "claude",
+    spawnFn: (bin, args, options) => ((call2 = { bin, args, options }), child2),
+  });
+  child2.stdout.write(JSON.stringify({ type: "result", is_error: true, result: "API Error: 429 rate_limit_error" }) + "\n");
+  await new Promise((r) => setImmediate(r));
+  child2.emit("close", 0);
+  await assert.rejects(pending2, (err) => err.quota === true && err.message === "claude quota");
+  assert.equal(call2.args[call2.args.indexOf("--model") + 1], "sonnet");
 });
