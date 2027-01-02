@@ -1,6 +1,16 @@
 // 메모 AI 서버의 기능(라우트) 레지스트리.
 // 새 기능을 추가할 때는 server.mjs 의 인증·한도·에이전트 선택·로그를 건드리지 않고
 // 공통 규칙({ path, parse, perHour, maxBody, maxRunning, lane, supportsAgy, task|execute, finish })으로 여기에 등록한다.
+import { ALARM_JUDGE, ALARM_JUDGE_MAX_BODY, parseAlarmJudge, toPhotoVerdict } from "./alarm.mjs";
+import {
+  CALENDAR_COMMAND,
+  CALENDAR_PARSE,
+  CALENDAR_PARSE_MAX_BODY,
+  parseCalendarCommand,
+  parseCalendarParse,
+  toCalendarParseResponse,
+  toCommandResult,
+} from "./calendar.mjs";
 import { ASK, ORGANIZE, toAnswer, toOrganized } from "./claude.mjs";
 import { COMMAND, parseCommand, toCommand } from "./command.mjs";
 import { DEFAULT_LANE_LIMITS } from "./lanes.mjs";
@@ -131,6 +141,36 @@ export const DEFAULT_ROUTES = Object.freeze([
     task: SCREENSHOT_CLASSIFY,
     parse: parseScreenshots,
     finish: (v, input) => toShotKinds(v, input.images.length),
+  },
+  {
+    path: "/calendar/parse",
+    lane: (input) => (input?.image ? "image" : "text"),
+    perHour: 60,
+    maxBody: CALENDAR_PARSE_MAX_BODY,
+    supportsAgy: CALENDAR_PARSE.supportsAgy,
+    task: CALENDAR_PARSE,
+    parse: parseCalendarParse,
+    finish: toCalendarParseResponse,
+  },
+  {
+    path: "/calendar/command",
+    lane: "text",
+    perHour: 60,
+    supportsAgy: true,
+    task: CALENDAR_COMMAND,
+    parse: parseCalendarCommand,
+    finish: (v, input) => toCommandResult(v, input.events),
+  },
+  {
+    path: "/alarms/judge",
+    lane: "image",
+    perHour: 60,
+    maxRunning: 1,
+    maxBody: ALARM_JUDGE_MAX_BODY,
+    supportsAgy: false,
+    task: ALARM_JUDGE,
+    parse: parseAlarmJudge,
+    finish: toPhotoVerdict,
   },
   {
     path: "/transcribe",

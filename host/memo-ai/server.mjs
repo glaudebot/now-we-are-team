@@ -1,4 +1,4 @@
-// 폰 앱(not-a-memo, not-a-remote, not-a-voice, not-a-portfolio, not-a-optimizer)용 AI 서버. 폰 → Tailscale Serve(:8444, tailnet 안에서만) → 127.0.0.1:3103 → Claude·Agy CLI
+// 폰 앱(not-a-memo, not-a-remote, not-a-voice, not-a-portfolio, not-a-optimizer, not-a-calendar, not-a-alarm)용 AI 서버. 폰 → Tailscale Serve(:8444, tailnet 안에서만) → 127.0.0.1:3103 → Claude·Agy CLI
 // 의존성 없음 (Node 내장만). 실행: node host/memo-ai/server.mjs  (start.ps1 이 띄운다)
 // 기능 등록은 routes.mjs, 실행 레인(text·image·external)·한도 관리는 lanes.mjs 가 맡는다.
 //
@@ -8,6 +8,9 @@
 //                              → {steps:[{type, value?}], reason}. launch·folder·button 의 value 는 그 목록의 번호 (1부터)
 //   POST /portfolio/parse      {text?, image?}                   → {broker, assets:[...]} (이미지는 Claude 전용·image 레인, 글만이면 Claude·Agy·text 레인)
 //   POST /screenshots/classify {images:[...]}                    → {kinds:[분류|null]} (Claude Haiku 전용·image 레인, 1~10장)
+//   POST /calendar/parse       {text?, image?}                   → {event} (이미지는 Claude 전용·image 레인, 글만이면 Claude·Agy·text 레인)
+//   POST /calendar/command     {text, events:[...]}              → {changes, message} (Claude·Agy·text 레인)
+//   POST /alarms/judge         {target, image}                   → {pass, reason} (Claude 전용·image 레인·라우트 동시 1개)
 //   POST /transcribe           {audio: base64 WAV}               → {text}. 말이 없으면 빈 글자. Groq 로 보내고 AI 는 부르지 않는다 (external 레인)
 //   POST /voice                {id, text}                        → {status, message, token}. 일정·할 일·알람·데스크톱 조작 (voice.mjs, pc.mjs)
 //   POST /voice/act            {token}                           → {status, message, token}. 추가 취소, 데스크톱 끄기·재시작·절전 실행
@@ -114,8 +117,11 @@ export function createMemoAi({
     const gone = new AbortController();
     res.on("close", () => gone.abort());
     try {
-      const raw = route.task
-        ? await activeRun(route.task, input, gone.signal)
+      const task = route.task && typeof route.task.system === "function"
+        ? { ...route.task, system: route.task.system(new Date(now())) }
+        : route.task;
+      const raw = task
+        ? await activeRun(task, input, gone.signal)
         : await route.execute(input, { run: activeRun, listen, wake, voice, signal: gone.signal });
       const result = route.finish(raw, input);
       if (!result) throw new Error("no usable value");
