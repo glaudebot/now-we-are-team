@@ -2,7 +2,7 @@
 import { EventEmitter } from "node:events";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createRemote, fetchMemoAiHealth, makeStartRunner, maskLogLine } from "./remote.mjs";
+import { createRemote, fetchMemoAiHealth, makeStartRunner, maskLogLine, summarizeStartOutput } from "./remote.mjs";
 
 function setup({ pending = [], failPost = false, prepare, swap } = {}) {
   const posts = [];
@@ -253,4 +253,87 @@ test("makeStartRunner: 시간 초과 시 /T 없이 powershell 만 종료하고 �
   assert.match(res.message, /시간 초과/);
   const tk = spawns.find((s) => s.bin === "taskkill");
   assert.deepEqual(tk?.args, ["/pid", "999", "/F"]);
+});
+
+test("summarizeStartOutput: PowerShell throw·cmdlet 오류에서 실제 오류 문장을 고른다", () => {
+  const enThrow = [
+    "방 서버가 60초 안에 뜨지 않았어요. 로그: C:\\repo\\host\\logs\\room.log",
+    "At C:\\repo\\host\\start.ps1:49 char:5",
+    '+     throw "방 서버가 60초 안에 뜨지 않았어요. 로그: $Log"',
+    "+     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~",
+    "    + CategoryInfo          : OperationStopped: (방 서버가 60초 안에 뜨지...:\\room.log:String) [], RuntimeException",
+    "    + FullyQualifiedErrorId : 방 서버가 60초 안에 뜨지 않았어요. 로그: C:\\repo\\host\\logs\\room.log",
+  ].join("\r\n");
+  assert.equal(
+    summarizeStartOutput(enThrow),
+    "방 서버가 60초 안에 뜨지 않았어요. 로그: C:\\repo\\host\\logs\\room.log",
+  );
+
+  const koThrow = [
+    "tailscale funnel 실패. 관리자 PowerShell 에서 실행했는지 확인해 주세요.",
+    "위치 C:\\repo\\host\\start.ps1:78 문자:5",
+    '+     throw "tailscale funnel 실패."',
+    "+     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~",
+    "    + CategoryInfo          : OperationStopped: (...:String) [], RuntimeException",
+    "    + FullyQualifiedErrorId : tailscale funnel 실패. 관리자 PowerShell 에서 실행했는지 확인해 주세",
+    "   요.",
+  ].join("\r\n");
+  assert.equal(
+    summarizeStartOutput(koThrow),
+    "tailscale funnel 실패. 관리자 PowerShell 에서 실행했는지 확인해 주세요.",
+  );
+
+  const cmdletErr = [
+    "Copy-Item : Access to the path 'C:\\dev\\nwat-room\\.env.local' is denied.",
+    "At C:\\repo\\host\\start.ps1:27 char:7",
+    "+       Copy-Item $HostEnv $RoomEnv -Force",
+    "+       ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~",
+    "    + CategoryInfo          : PermissionDenied: (FileInfo) [Copy-Item], UnauthorizedAccessException",
+    "    + FullyQualifiedErrorId : CopyFileInfoItemUnauthorizedAccessError,Microsoft.PowerShell.Commands.CopyItemCommand",
+  ].join("\r\n");
+  assert.equal(
+    summarizeStartOutput(cmdletErr),
+    "Copy-Item : Access to the path 'C:\\dev\\nwat-room\\.env.local' is denied.",
+  );
+
+  // stderr 가 비어 있으면 stdout 마지막 줄로 폴백하고 시크릿은 가린다
+  assert.equal(summarizeStartOutput("", "진행 중\nAGENT_KEY_CLAUDE=secretvalue123456"), "AGENT_KEY_CLAUDE=***");
+});
+
+test("makeStartRunner: start.ps1 이 한국어 throw 로 실패하면 FullyQualifiedErrorId 대신 실제 사유를 돌려준다", async () => {
+  const fakeSpawn = () => {
+    const child = new EventEmitter();
+    child.pid = 456;
+    child.stdout = Object.assign(new EventEmitter(), { destroy: () => {} });
+    child.stderr = Object.assign(new EventEmitter(), { destroy: () => {} });
+    setTimeout(() => {
+      child.stdout.emit("data", Buffer.from("최근 로그 마지막 줄\r\n", "utf8"));
+      child.stderr.emit(
+        "data",
+        Buffer.from(
+          [
+            "방 서버가 60초 안에 뜨지 않았어요. 로그: C:\\repo\\host\\logs\\room.log",
+            "At C:\\repo\\host\\start.ps1:49 char:5",
+            '+     throw "방 서버가 60초 안에 뜨지 않았어요. 로그: $Log"',
+            "+     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~",
+            "    + CategoryInfo          : OperationStopped: (...:String) [], RuntimeException",
+            "    + FullyQualifiedErrorId : 방 서버가 60초 안에 뜨지 않았어요. 로그: C:\\repo\\host\\logs\\room.log",
+          ].join("\r\n"),
+          "utf8",
+        ),
+      );
+      child.emit("close", 1);
+    }, 5);
+    return child;
+  };
+  const runner = makeStartRunner({
+    scriptPath: "C:\\repo\\host\\start.ps1",
+    cwd: "C:\\repo",
+    memoAiHealthUrl: "http://127.0.0.1:3103/health",
+    spawnFn: fakeSpawn,
+  });
+  const res = await runner();
+  assert.equal(res.ok, false);
+  assert.equal(res.message, "start.ps1 실행 실패: 방 서버가 60초 안에 뜨지 않았어요. 로그: C:\\repo\\host\\logs\\room.log");
+  assert.doesNotMatch(res.message, /FullyQualifiedErrorId/);
 });

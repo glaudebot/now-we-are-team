@@ -65,13 +65,41 @@ export async function fetchMemoAiHealth({ url, fetchFn = fetch, timeoutMs = MEMO
   }
 }
 
-function summarizeStartOutput(tail) {
-  const lines = String(tail ?? "")
+const PS_LOCATION_RE = /^(?:At\s+.+\s+char:\d+|위치\s+.+\s+문자:\d+)/i;
+const PS_STACK_NOISE_RE = /^(?:\+\s|~+$|CategoryInfo\s*:|FullyQualifiedErrorId\s*:)/i;
+const PS_META_HEADER_RE = /^\+\s*(?:CategoryInfo|FullyQualifiedErrorId)\s*:/i;
+
+function extractErrorLine(text) {
+  const lines = String(text ?? "")
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
   if (lines.length === 0) return "";
+
+  // PowerShell 오류 블록은 "실제 오류 문장" 뒤에 "At <file>:<line> char:<col>"(또는 한국어 "위치 ... 문자:")이 온다.
+  for (let i = lines.length - 1; i >= 1; i -= 1) {
+    if (!PS_LOCATION_RE.test(lines[i])) continue;
+    for (let j = i - 1; j >= 0; j -= 1) {
+      if (!PS_LOCATION_RE.test(lines[j]) && !PS_STACK_NOISE_RE.test(lines[j])) {
+        return maskLogLine(lines[j]).slice(0, 160);
+      }
+    }
+  }
+
+  // 구조화 위치 줄이 없으면 CategoryInfo/FullyQualifiedErrorId 블록 이후 줄바꿈 조각을 제외하고 마지막 유효 줄을 고른다.
+  const metaIdx = lines.findIndex((l) => PS_META_HEADER_RE.test(l));
+  const candidateLines = metaIdx >= 0 ? lines.slice(0, metaIdx) : lines;
+  for (let i = candidateLines.length - 1; i >= 0; i -= 1) {
+    if (!PS_LOCATION_RE.test(candidateLines[i]) && !PS_STACK_NOISE_RE.test(candidateLines[i])) {
+      return maskLogLine(candidateLines[i]).slice(0, 160);
+    }
+  }
   return maskLogLine(lines[lines.length - 1]).slice(0, 160);
+}
+
+/** start.ps1 실패 출력에서 + FullyQualifiedErrorId 같은 꼬리 대신 실제 오류 문장을 고른다 */
+export function summarizeStartOutput(stderr, stdout = "") {
+  return extractErrorLine(stderr) || extractErrorLine(stdout);
 }
 
 /**
@@ -123,9 +151,13 @@ export function makeStartRunner({
       let settled = false;
       let timedOut = false;
       let exitTimer = null;
-      let tail = "";
-      const keep = (chunk) => {
-        tail = (tail + chunk.toString("utf8")).slice(-4000);
+      let stdoutTail = "";
+      let stderrTail = "";
+      const keepStdout = (chunk) => {
+        stdoutTail = (stdoutTail + chunk.toString("utf8")).slice(-4000);
+      };
+      const keepStderr = (chunk) => {
+        stderrTail = (stderrTail + chunk.toString("utf8")).slice(-4000);
       };
       const finish = (res) => {
         if (settled) return;
@@ -143,23 +175,23 @@ export function makeStartRunner({
         }
         child.stdout?.destroy?.();
         child.stderr?.destroy?.();
-        finish({ ok: false, timedOut: true, tail });
+        finish({ ok: false, timedOut: true, stdoutTail, stderrTail });
       }, timeoutMs);
 
-      child.stdout?.on("data", keep);
-      child.stderr?.on("data", keep);
-      child.on("error", (e) => finish({ ok: false, error: e.message, tail }));
+      child.stdout?.on("data", keepStdout);
+      child.stderr?.on("data", keepStderr);
+      child.on("error", (e) => finish({ ok: false, error: e.message, stdoutTail, stderrTail }));
       child.on("exit", (code) => {
         if (settled) return;
         exitTimer = setTimeout(() => {
           child.stdout?.destroy?.();
           child.stderr?.destroy?.();
-          finish({ ok: code === 0 && !timedOut, code: code ?? -1, timedOut, tail });
+          finish({ ok: code === 0 && !timedOut, code: code ?? -1, timedOut, stdoutTail, stderrTail });
         }, exitGraceMs);
         exitTimer.unref?.();
       });
       child.on("close", (code) => {
-        finish({ ok: code === 0 && !timedOut, code: code ?? -1, timedOut, tail });
+        finish({ ok: code === 0 && !timedOut, code: code ?? -1, timedOut, stdoutTail, stderrTail });
       });
     });
 
@@ -167,7 +199,7 @@ export function makeStartRunner({
       return { ok: false, message: `start.ps1 실행 시간 초과 (${Math.round(timeoutMs / 1000)}초)` };
     }
     if (!run.ok) {
-      const detail = run.error || summarizeStartOutput(run.tail) || `종료 코드 ${run.code ?? -1}`;
+      const detail = run.error || summarizeStartOutput(run.stderrTail, run.stdoutTail) || `종료 코드 ${run.code ?? -1}`;
       return { ok: false, message: `start.ps1 실행 실패: ${detail}`.slice(0, 220) };
     }
 
