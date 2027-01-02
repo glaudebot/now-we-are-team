@@ -9,9 +9,10 @@
 //   POST /transcribe {audio: base64 WAV}         → {text}. 말이 없으면 빈 글자. Groq 로 보내고 AI 는 부르지 않는다
 //   POST /voice    {id, text}                       → {status, message, token}. 일정·할 일·알람을 방 앱에서 추가·조회하고, 수정·삭제는 음성 요청함에 쌓는다 (voice.mjs)
 //   POST /voice/act {token}                         → {status, message, token}. 추가 취소
-//   GET  /health   → {ok, activeAgent, checkedAt}
+//   GET  /health   → {ok, commit, pid, activeAgent, checkedAt}
 //
 // 메모·질문·시킨 말·녹음·답은 메모리에서만 다루고 DB·파일·로그에 쓰지 않는다 (/voice 로 넣은 일정·할 일·알람과 음성 요청은 방 앱 DB 에 들어간다). 로그에는 경로·결과·걸린 시간만 남긴다.
+import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -26,6 +27,21 @@ import { createVoice, parseVoice } from "./voice.mjs";
 import { parseWake, sendWake } from "./wake.mjs";
 
 export const PORT = 3103;
+const SHA40_RE = /^[0-9a-f]{40}$/i;
+
+/** 기동 시 실행 중인 저장소 커밋 SHA 를 한 번 읽는다 (환경변수 우선, 없으면 git HEAD) */
+export function readRepoCommit(repoDir, { env = process.env, execFileSyncFn = execFileSync } = {}) {
+  const fromEnv = String(env.MEMO_AI_COMMIT_SHA || env.HOST_GIT_COMMIT_SHA || "").trim();
+  if (SHA40_RE.test(fromEnv)) return fromEnv.toLowerCase();
+  try {
+    const out = execFileSyncFn("git", ["-C", repoDir, "rev-parse", "HEAD"], { timeout: 5_000, windowsHide: true })
+      .toString("utf8")
+      .trim();
+    return SHA40_RE.test(out) ? out.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
 const MAX_RUNNING = 2;
 const ROUTES = {
   "/organize": { perHour: 60, task: ORGANIZE, parse: (body) => parseInput("/organize", body), finish: toOrganized },
@@ -46,6 +62,8 @@ export function createMemoAi({
   callRoom,
   log = () => {},
   now = Date.now,
+  commit = null,
+  pid = process.pid,
 } = {}) {
   let owner = null;
   let running = 0;
@@ -84,7 +102,7 @@ export function createMemoAi({
   }
 
   async function handle(req, res, path) {
-    if (req.method === "GET" && path === "/health") return { ok: true, ...agentPicker.snapshot() };
+    if (req.method === "GET" && path === "/health") return { ok: true, commit, pid, ...agentPicker.snapshot() };
     if (req.method === "POST" && path === "/wake") {
       await checkUser(req);
       const target = parseWake(await readJson(req));
@@ -149,10 +167,12 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const kst = () => new Date(Date.now() + 9 * 3_600_000).toISOString().slice(0, 19).replace("T", " ");
   const log = (message) => appendFileSync(join(logDir, "memo-ai.log"), `[${kst()}] ${message}\n`);
   const picker = createAgentPicker({ log });
-  const server = createMemoAi({ log, picker });
+  const repoDir = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+  const commit = readRepoCommit(repoDir);
+  const server = createMemoAi({ log, picker, commit, pid: process.pid });
   server.on("close", () => picker.stop());
   server.listen(PORT, "127.0.0.1", () => {
-    log(`메모 AI 서버 시작 127.0.0.1:${PORT}`);
+    log(`메모 AI 서버 시작 127.0.0.1:${PORT} (commit=${commit?.slice(0, 7) ?? "unknown"}, pid=${process.pid})`);
     picker.start();
   });
 }

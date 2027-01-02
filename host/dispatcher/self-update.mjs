@@ -13,12 +13,14 @@ function git(repoDir, args, timeoutMs) {
   });
 }
 
-/** 저장소가 main 을 체크아웃 중일 때만 SHA 를 돌려준다 (다른 브랜치면 건드리지 않는다) */
-export function makeHostShaReaders({ repoDir, branch = "main", gitFn = git }) {
+/** 저장소가 main 을 체크아웃 중일 때만 SHA 를 돌려준다 (다른 브랜치면 건드리지 않는다). runningCommit 이 있으면 디스크가 먼저 pull 돼도 실행 중 커밋 기준으로 비교한다 */
+export function makeHostShaReaders({ repoDir, branch = "main", runningCommit = null, gitFn = git }) {
+  const fixedSha = typeof runningCommit === "string" && SHA40_RE.test(runningCommit.trim()) ? runningCommit.trim().toLowerCase() : null;
   return {
     getLocalSha: async () => {
       const cur = await gitFn(repoDir, ["rev-parse", "--abbrev-ref", "HEAD"], 10_000);
       if (!cur.ok || cur.out !== branch) return null;
+      if (fixedSha) return fixedSha;
       const r = await gitFn(repoDir, ["rev-parse", "HEAD"], 10_000);
       return r.ok && SHA40_RE.test(r.out) ? r.out.toLowerCase() : null;
     },

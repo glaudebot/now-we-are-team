@@ -3,7 +3,7 @@
 //
 //   POST /fire          {room_id, trigger_seq, from}  → 202 (큐에 넣음). 인증: Authorization: Bearer <DISPATCHER_SECRET>
 //   POST /fire          {agent:"agy", kind}           → Agy 워커 127.0.0.1 /wake 로 넘김 (M1-3). 202 = 워커가 받음, 502 = 못 받음
-//   GET  /health        → {ok, running, queued}. running 은 일반 작업, 없으면 답장 전용 작업의 번호
+//   GET  /health        → {ok, running, queued, reloading, paused, commit, pid}. running 은 일반 작업, 없으면 답장 전용 작업의 번호
 //   POST /defer         {trigger_seq}                → 답장 전용 세션이 "코드 작업이라 못 해요" 하고 대기열로 돌려보냄 (#5523)
 //   ANY  /room/<경로>    → ROOM_API_BASE/<경로> 로 넘김 + Authorization: Bearer <AGENT_KEY_CLAUDE> 를 붙임
 //                          (클라우드 세션의 프록시 역할. 키는 claude 자식 프로세스에 넘기지 않는다)
@@ -27,7 +27,7 @@ import {
   makeReloadFailNotifier,
 } from "./auto-reload.mjs";
 import { makeHostShaReaders, makeSelfUpdater } from "./self-update.mjs";
-import { createRemote } from "./remote.mjs";
+import { createRemote, makeStartRunner } from "./remote.mjs";
 import { makeQueueStore } from "./queue-store.mjs";
 import { describeFailure } from "./fail-reason.mjs";
 import { makePrefetcher } from "./prefetch.mjs";
@@ -611,7 +611,15 @@ export function createDispatcher(opts) {
     try {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       if (url.pathname === "/health" && req.method === "GET") {
-        return send(res, 200, { ok: true, running: (running ?? light)?.seq ?? null, queued: queue.length, reloading: swapHoldCount > 0, paused });
+        return send(res, 200, {
+          ok: true,
+          running: (running ?? light)?.seq ?? null,
+          queued: queue.length,
+          reloading: swapHoldCount > 0,
+          paused,
+          commit: opts.commit ?? null,
+          pid: opts.pid ?? process.pid,
+        });
       }
       if (url.pathname === "/reload-room" && req.method === "POST") {
         let body = {};
@@ -951,6 +959,17 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       }
     },
   });
+  const hostRepoDir = resolve(HOST_DIR, "..");
+  const gitOut = (args) => {
+    try {
+      return execFileSync("git", ["-C", hostRepoDir, ...args], { timeout: 5_000, windowsHide: true }).toString().trim();
+    } catch {
+      return null;
+    }
+  };
+  const runningCommitRaw = gitOut(["rev-parse", "HEAD"]);
+  const runningCommit = runningCommitRaw && /^[0-9a-f]{40}$/i.test(runningCommitRaw) ? runningCommitRaw.toLowerCase() : null;
+  const runningBranch = gitOut(["rev-parse", "--abbrev-ref", "HEAD"]);
   let autoReloader = null;
   // 작업 중에 온 질문에 따로 답하는 세션 (#5523). CLAUDE_LIGHT_LANE=0 이면 끄고 예전처럼 하나씩만 한다
   const lightEnabled = env.CLAUDE_LIGHT_LANE !== "0";
@@ -959,6 +978,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     agentKey: env.AGENT_KEY_CLAUDE,
     roomApiBase,
     vercelApiBase,
+    commit: runningCommit,
+    pid: process.pid,
     log,
     triggerRoomReload: () => (autoReloader ? autoReloader.triggerNow() : { triggered: false, reason: "disabled" }),
     runJob: makeClaudeRunner({
@@ -1036,13 +1057,12 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       ? Number(env.HOST_SELF_UPDATE_INTERVAL_SEC)
       : 90;
   let selfUpdater = null;
-  const hostRepoDir = resolve(HOST_DIR, "..");
   // 후처리·원격 재시작이 같은 prepare(git pull)·swap(WMI 독립 대기자로 재기동 뒤 종료)을 쓴다
   const hostUpdater = makeSelfUpdater({ repoDir: hostRepoDir, serverPath: join(HERE, "server.mjs"), log });
   if (selfUpdateSec > 0 && process.platform === "win32") {
     selfUpdater = createAutoReloader({
       intervalMs: selfUpdateSec * 1000,
-      ...makeHostShaReaders({ repoDir: hostRepoDir, branch: "main" }),
+      ...makeHostShaReaders({ repoDir: hostRepoDir, branch: "main", runningCommit }),
       ...hostUpdater,
       acquireSwapGate: () => acquireSwapGate({ allowDuringDeploy: false }),
       log,
@@ -1057,20 +1077,26 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       : 20;
   let remote = null;
   if (remoteSec > 0) {
-    const gitOut = (args) => {
-      try {
-        return execFileSync("git", ["-C", hostRepoDir, ...args], { timeout: 5_000, windowsHide: true }).toString().trim();
-      } catch {
-        return null;
-      }
-    };
-    const reported = { commit: gitOut(["rev-parse", "HEAD"]), branch: gitOut(["rev-parse", "--abbrev-ref", "HEAD"]), host: process.env.COMPUTERNAME ?? null };
+    const memoAiPort = Number(env.MEMO_AI_PORT || 3103);
+    const memoAiHealthUrl = `http://127.0.0.1:${memoAiPort}/health`;
+    const reported = { commit: runningCommit, pid: process.pid, branch: runningBranch, host: process.env.COMPUTERNAME ?? null };
+    const runStart = makeStartRunner({
+      scriptPath: join(HOST_DIR, "start.ps1"),
+      cwd: hostRepoDir,
+      memoAiHealthUrl,
+      prepare: async () => {
+        if (gitOut(["rev-parse", "--abbrev-ref", "HEAD"]) !== "main") return { ok: true };
+        return await hostUpdater.prepare();
+      },
+      log,
+    });
     remote = createRemote({
       roomApiBase,
       agentKey: env.AGENT_KEY_CLAUDE,
       intervalMs: remoteSec * 1000,
       logFile,
       log,
+      memoAiHealthUrl,
       getStatus: () => {
         const st = dispatcherState();
         const job = st.running ?? st.light;
@@ -1090,6 +1116,12 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         cancelJob,
         clearQueue,
         reloadRoom: () => (autoReloader ? autoReloader.triggerNow() : { triggered: false, reason: "disabled" }),
+        runStart,
+        onRunStartComplete: (health) => {
+          if (selfUpdater && runningCommit && health?.memoAiCommit && health.memoAiCommit !== runningCommit) {
+            selfUpdater.triggerNow();
+          }
+        },
         acquireSwapGate: () => acquireSwapGate({ allowDuringDeploy: false }),
         selfUpdater: hostUpdater,
       },
