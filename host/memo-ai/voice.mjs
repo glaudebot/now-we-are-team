@@ -1,15 +1,18 @@
 // 음성 명령 실행 (not-a-voice): 받아쓴 말을 일정·할 일·알람 동작 하나로 바꿔 방 앱 API 로 실행한다.
 // 추가와 조회는 바로 하고, 수정·삭제는 방 앱의 음성 요청함에 쌓기만 한다. 실행은 사용자가 방 앱에서 골라서 한다 (#7644).
 // 데스크톱 조작은 요청함에 쌓지 않고 바로 하며, 절전·재시작·끄기만 폰에서 `실행`을 눌러야 한다 (pc.mjs, #7701).
+// 채팅방 메시지는 사용자 이름과 `음성` 표시로 바로 올린다. 질문·메모 전용이고 그 표시는 방 앱이 붙인다 (#8033).
 // 말과 목록은 메모리에서만 다루고, 오류에도 내용을 담지 않는다.
 import { randomUUID } from "node:crypto";
 import { PC, planPc } from "./pc.mjs";
 import { HttpError, Refused } from "./request.mjs";
 import { parseWake, sendWake } from "./wake.mjs";
 
-/** 디스패처 프록시가 키를 붙인다. 여기서는 아래 네 경로만 부른다. */
+/** 디스패처 프록시가 키를 붙인다. 여기서는 아래 다섯 경로만 부른다. */
 const ROOM = "http://127.0.0.1:3101/room";
-const PATHS = { event: "/api/calendar/events", todo: "/api/calendar/todos", alarm: "/api/alarms", request: "/api/voice-requests" };
+const PATHS = { event: "/api/calendar/events", todo: "/api/calendar/todos", alarm: "/api/alarms", request: "/api/voice-requests", message: "/api/voice-messages" };
+/** 채팅방에서 부를 수 있는 에이전트와, 답에 쓰는 이름 */
+const AGENTS = { claude: "클로드", agy: "아기", pickle: "피클", muse: "뮤즈" };
 const NAMES = { event: "일정", todo: "할 일", alarm: "알람" };
 const OPS = { update: "수정", delete: "삭제", done: "완료", undone: "완료 취소", on: "켜기", off: "끄기", skip: "건너뛰기" };
 const REPEATS = { NONE: "", DAILY: "매일", WEEKLY: "매주", MONTHLY: "매월", YEARLY: "매년", LUNAR_YEARLY: "음력 매년" };
@@ -47,16 +50,23 @@ const COMMON = [
 
 export const READ = {
   system: [
-    "너는 사용자가 말한 것을 일정·할 일·알람 동작이나 데스크톱 조작 하나로 바꾸는 변환기다. 입력은 {now, text} JSON 이다.",
+    "너는 사용자가 말한 것을 일정·할 일·알람 동작, 데스크톱 조작, 채팅방 메시지 가운데 하나로 바꾸는 변환기다. 입력은 {now, text} JSON 이다.",
     ...COMMON,
     "",
-    "- action: add 추가, list 보여 주기, change 이미 있는 것을 고치기·지우기·끝내기·끄기·켜기·건너뛰기, pc 데스크톱 조작, pc_on 꺼진 데스크톱 켜기, none.",
+    "- action: add 추가, list 보여 주기, change 이미 있는 것을 고치기·지우기·끝내기·끄기·켜기·건너뛰기, pc 데스크톱 조작, pc_on 꺼진 데스크톱 켜기, send 채팅방에 메시지 보내기, none.",
     "- pc: 데스크톱에서 재생·멈춤·이전 곡·다음 곡·앞뒤로 옮기기, 볼륨·음소거, 프로그램·폴더 열기, 모니터 끄기, 잠금·절전·재시작·끄기를 시키는 말. 유튜브·음악·영상을 멈추거나 트는 말도 pc 다. kind 는 none 으로 하고 나머지는 비운다. 할 수 있는지와 무엇을 할지는 다음 단계에서 정한다.",
     "  - 데스크톱 조작끼리는 여러 가지를 이어 말해도 pc 하나다. 일정·할 일·알람이나 켜기와 섞이면 none.",
     "  - pc_on 은 컴퓨터(PC·데스크톱)의 전원을 켜라는 말만이다. 이것도 kind 는 none.",
     "  - 무엇을 끄거나 켜라는지 말하지 않으면 (\"꺼줘\") 알람인지 컴퓨터인지 모르니 none 이고, reason 에 무엇을 끌지 함께 말해 달라고 적는다.",
     "  - \"컴퓨터 수리 맡기기\"처럼 컴퓨터가 일정이나 할 일의 이름에 들어 있을 뿐이면 pc 가 아니다.",
-    "- kind: event 날짜가 있는 약속, todo 해야 할 일, alarm 울려서 깨우거나 알리는 것. 셋 중 무엇인지 모르면 none 으로 하고 action 도 none (pc·pc_on 은 예외).",
+    "- send: 채팅방(단톡방·팀 방)에 글을 남기라거나, 에이전트에게 묻거나 전하라는 말. 에이전트는 클로드 claude, 아기(에이지와이·안티그래비티) agy, 피클 pickle, 뮤즈 muse 넷뿐이다. kind 는 none.",
+    "  - 채팅방이나 에이전트 이름을 말했을 때만 send 다. \"엄마한테 문자 보내 줘\"처럼 다른 사람이나 다른 앱으로 보내라는 말, 그냥 묻는 말은 none.",
+    "  - \"클로드한테 물어보기 할 일에 추가해 줘\"처럼 일정·할 일·알람을 만들라는 말이면 send 가 아니라 add 다.",
+    "  - to: 부르라고 한 에이전트 하나. 이름 없이 채팅방에 보내라고만 했거나, 이름이 전할 내용 속에 나올 뿐이면 none. 둘 이상에게 보내라면 action 을 none 으로 하고 reason 에 한 명씩 말해 달라고 적는다.",
+    "  - message: 전할 말만 적는다. \"채팅방에\", \"~라고 보내 줘\", \"~한테 물어봐 줘\" 는 빼고, 옮긴 말투는 직접 하는 말투로 되돌린다 (\"배포 끝났는지 물어봐 줘\" → \"배포 끝났어?\"). 답하거나 요약하거나 내용을 보태지 않고, 시각·날짜도 말한 그대로 둔다. 전할 말이 없으면 action 을 none 으로 하고 reason 에 무엇을 보낼지 함께 말해 달라고 적는다.",
+    "  - 전할 말 속에 일정이나 데스크톱 조작, 여러 가지 일이 나와도 send 하나다. 그 일은 하지 않는다.",
+    "  - send 가 아니면 to 는 none, message 는 빈 문자열.",
+    "- kind: event 날짜가 있는 약속, todo 해야 할 일, alarm 울려서 깨우거나 알리는 것. 셋 중 무엇인지 모르면 none 으로 하고 action 도 none (pc·pc_on·send 는 예외).",
     "- 시키는 말이 없어도 한 가지 일을 이미 했다고 말하면 (\"세탁소 들렀어\", \"책 반납했어\") 그 할 일을 끝냈다는 뜻이니 change, todo 다. 목록에 있는지는 다음 단계에서 본다. 아직 못 했다는 말, 묻는 말, 하려는 말은 아니다.",
     "- change 면 kind 만 정하고 나머지는 비운다. 무엇을 어떻게 바꿀지는 다음 단계에서 정한다.",
     "- list: date 부터 endDate 까지를 묻는 것이다 (하루면 같은 날짜). 기간을 말하지 않으면 둘 다 비운다.",
@@ -67,9 +77,11 @@ export const READ = {
     "- 쓰지 않는 repeat 는 빈 문자열, days 는 빈 배열.",
   ].join("\n"),
   schema: schema({
-    action: { type: "string", enum: ["add", "list", "change", "pc", "pc_on", "none"] },
+    action: { type: "string", enum: ["add", "list", "change", "pc", "pc_on", "send", "none"] },
     kind: { type: "string", enum: ["event", "todo", "alarm", "none"] },
     ...fields,
+    to: { type: "string", enum: [...Object.keys(AGENTS), "none"] },
+    message: str,
     reason: str,
   }),
 };
@@ -489,6 +501,21 @@ export function createVoice({ run, call = callRoom, pc = planPc, wake = sendWake
     return { status: "done", message: "데스크톱을 켜는 신호를 보냈어요. 켜졌는지는 확인하지 못해요.", token: null };
   }
 
+  async function sendMessage(id, a) {
+    const text = line(a.message, MAX_TEXT);
+    const to = a.to === "none" ? null : a.to;
+    if (to !== null && !Object.hasOwn(AGENTS, to ?? "")) throw new Error("no usable value");
+    if (!text) return say("무엇을 보낼지 함께 말해 주세요.");
+    const sent = await call("POST", "message", { body: { id, text, to } });
+    const missed = to && !sent.routed_to.includes(to);
+    const why = sent.is_paused ? "방이 정지 중이라" : "꺼져 있어서";
+    return {
+      status: "done",
+      message: `채팅방에 보냈어요.\n${to ? `${AGENTS[to]}에게: ` : ""}${text}${missed ? `\n${why} ${AGENTS[to]}를 부르지는 못했어요.` : ""}`,
+      token: null,
+    };
+  }
+
   async function revisionOf(kind, id) {
     if (kind === "event") {
       const { event } = await call("GET", kind, { id });
@@ -507,6 +534,10 @@ export function createVoice({ run, call = callRoom, pc = planPc, wake = sendWake
     if (a?.action === "pc" || a?.action === "pc_on") {
       if (limited.aborted) throw new Error("aborted");
       return a.action === "pc" ? await control(text, limited) : await turnOn();
+    }
+    if (a?.action === "send") {
+      if (limited.aborted) throw new Error("aborted");
+      return await sendMessage(id, a);
     }
     if (a?.action === "none" || a?.kind === "none") return say(line(a.reason, 200) || "무슨 말인지 알아듣지 못했어요.");
     if (!Object.hasOwn(NAMES, a?.kind ?? "")) throw new Error("no usable value");

@@ -23,6 +23,7 @@ function setup({ answers, events = [], todos = [], alarms = [], devices = [{}], 
     if (method !== "GET") {
       if (room.fail) throw room.fail;
       calls.push({ method, kind, id, body });
+      if (kind === "message") return { seq: 1, routed_to: room.routed ?? (body.to ? [body.to] : []), is_paused: room.paused ?? false };
       if (kind === "request") return { request: { status: requestStatus }, replaced };
       const item = { id: body?.id, data: { days: [], date: TODAY, enabled: true, ...body }, revision: 1, deletedAt: null };
       if (method === "POST") (kind === "todo" ? todos : alarms).push({ ...item });
@@ -217,6 +218,26 @@ test("모르는 답이나 없는 번호면 아무것도 하지 않는다", async
   }
   const s = setup({ answers: [read("none", "none", { reason: "오전인지 오후인지\n말해 주세요." })] });
   assert.deepEqual(await ask(s), { status: "info", message: "오전인지 오후인지 말해 주세요.", token: null });
+});
+
+test("채팅방: 말한 내용을 보내고, 부르지 못했으면 알린다", async () => {
+  const send = (more) => read("send", "none", { to: "none", message: "", ...more });
+  const s = setup({ answers: [send({ to: "claude", message: "배포 끝났어?" }), send({ message: "우유\n메모" }), send({ to: "agy", message: "안녕" })] });
+  const [a, same] = await Promise.all([ask(s), ask(s)]);
+  assert.equal(a, same);
+  assert.deepEqual(a, { status: "done", message: "채팅방에 보냈어요.\n클로드에게: 배포 끝났어?", token: null });
+  assert.equal((await ask(s, "말", "request-2")).message, "채팅방에 보냈어요.\n우유 메모");
+  assert.deepEqual(s.calls.map((c) => c.body), [
+    { id: "request-1", text: "배포 끝났어?", to: "claude" },
+    { id: "request-2", text: "우유 메모", to: null },
+  ]);
+  s.room.routed = [];
+  assert.match((await ask(s, "말", "request-3")).message, /꺼져 있어서 아기를 부르지는 못했어요/);
+
+  const bad = setup({ answers: [send({ to: "gemini", message: "안녕" }), send({ message: " " })] });
+  await assert.rejects(ask(bad));
+  assert.match((await ask(bad, "말", "request-2")).message, /무엇을 보낼지/);
+  assert.equal(bad.calls.length, 0);
 });
 
 test("앱이 연결을 끊었으면 넣지 않는다", async () => {
