@@ -14,6 +14,9 @@ export class HttpError extends Error {
   }
 }
 
+/** 이유를 적어 거절한 것. 이유는 폰에만 보여 주고 로그에는 남기지 않는다. */
+export class Refused extends Error {}
+
 const text = (v) => typeof v === "string";
 
 /** 요청 값을 확인하고 모델에 넘길 것만 골라 담는다. 틀리면 null */

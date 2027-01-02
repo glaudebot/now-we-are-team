@@ -28,3 +28,4 @@
 - 2027-01-01 메모 AI 서버에 음성 명령 받아쓰기 `POST /transcribe` 추가 (Groq whisper-large-v3 → 한도 초과 시 turbo, 키는 PC 파일). not-a-voice 0.2.0 용 (#7463)
 - 2027-01-01 메모 AI 서버에 음성 명령 실행 `POST /voice`·`/voice/act` 추가 (Claude 해석 → 디스패처 프록시 → 방 앱 일정·할 일·알람 API, 새 키 없음). not-a-voice 0.3.0 용 (#7495)
 - 2027-01-02 음성 명령의 수정·삭제를 폰 확인 대신 방 앱 음성 요청함(`/api/voice-requests`)에 쌓기로 변경 (새 키 없음) (#7644)
+- 2027-01-02 음성 명령으로 데스크톱 조작 추가 (노트북을 not-a-remote 에 기기로 등록해 Tailscale 8446 으로 전송, 열쇠는 PC 파일 `pc-remote.json`) (#7701)

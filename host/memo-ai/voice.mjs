@@ -1,8 +1,11 @@
 // 음성 명령 실행 (not-a-voice): 받아쓴 말을 일정·할 일·알람 동작 하나로 바꿔 방 앱 API 로 실행한다.
 // 추가와 조회는 바로 하고, 수정·삭제는 방 앱의 음성 요청함에 쌓기만 한다. 실행은 사용자가 방 앱에서 골라서 한다 (#7644).
+// 데스크톱 조작은 요청함에 쌓지 않고 바로 하며, 절전·재시작·끄기만 폰에서 `실행`을 눌러야 한다 (pc.mjs, #7701).
 // 말과 목록은 메모리에서만 다루고, 오류에도 내용을 담지 않는다.
 import { randomUUID } from "node:crypto";
-import { HttpError } from "./request.mjs";
+import { PC, planPc } from "./pc.mjs";
+import { HttpError, Refused } from "./request.mjs";
+import { parseWake, sendWake } from "./wake.mjs";
 
 /** 디스패처 프록시가 키를 붙인다. 여기서는 아래 네 경로만 부른다. */
 const ROOM = "http://127.0.0.1:3101/room";
@@ -14,6 +17,8 @@ const API_TIMEOUT_MS = 15_000;
 const WORK_TIMEOUT_MS = 60_000;
 /** `취소` 버튼과 같은 요청을 기억하는 시간 */
 export const KEEP_MS = 30 * 60_000;
+/** 데스크톱 끄기 확인은 한참 뒤에 눌려 실행되지 않게 짧게 둔다. */
+export const PC_CONFIRM_MS = 60_000;
 const MAX_TEXT = 1000;
 const MAX_ITEMS = 300;
 const MAX_LINES = 10;
@@ -42,11 +47,16 @@ const COMMON = [
 
 export const READ = {
   system: [
-    "너는 사용자가 말한 것을 일정·할 일·알람 동작 하나로 바꾸는 변환기다. 입력은 {now, text} JSON 이다.",
+    "너는 사용자가 말한 것을 일정·할 일·알람 동작이나 데스크톱 조작 하나로 바꾸는 변환기다. 입력은 {now, text} JSON 이다.",
     ...COMMON,
     "",
-    "- action: add 추가, list 보여 주기, change 이미 있는 것을 고치기·지우기·끝내기·끄기·켜기·건너뛰기, none.",
-    "- kind: event 날짜가 있는 약속, todo 해야 할 일, alarm 울려서 깨우거나 알리는 것. 모르면 none 으로 하고 action 도 none.",
+    "- action: add 추가, list 보여 주기, change 이미 있는 것을 고치기·지우기·끝내기·끄기·켜기·건너뛰기, pc 데스크톱 조작, pc_on 꺼진 데스크톱 켜기, none.",
+    "- pc: 데스크톱에서 재생·멈춤·이전 곡·다음 곡·앞뒤로 옮기기, 볼륨·음소거, 프로그램·폴더 열기, 모니터 끄기, 잠금·절전·재시작·끄기를 시키는 말. 유튜브·음악·영상을 멈추거나 트는 말도 pc 다. kind 는 none 으로 하고 나머지는 비운다. 할 수 있는지와 무엇을 할지는 다음 단계에서 정한다.",
+    "  - 데스크톱 조작끼리는 여러 가지를 이어 말해도 pc 하나다. 일정·할 일·알람이나 켜기와 섞이면 none.",
+    "  - pc_on 은 컴퓨터(PC·데스크톱)의 전원을 켜라는 말만이다. 이것도 kind 는 none.",
+    "  - 무엇을 끄거나 켜라는지 말하지 않으면 (\"꺼줘\") 알람인지 컴퓨터인지 모르니 none 이고, reason 에 무엇을 끌지 함께 말해 달라고 적는다.",
+    "  - \"컴퓨터 수리 맡기기\"처럼 컴퓨터가 일정이나 할 일의 이름에 들어 있을 뿐이면 pc 가 아니다.",
+    "- kind: event 날짜가 있는 약속, todo 해야 할 일, alarm 울려서 깨우거나 알리는 것. 셋 중 무엇인지 모르면 none 으로 하고 action 도 none (pc·pc_on 은 예외).",
     "- 시키는 말이 없어도 한 가지 일을 이미 했다고 말하면 (\"세탁소 들렀어\", \"책 반납했어\") 그 할 일을 끝냈다는 뜻이니 change, todo 다. 목록에 있는지는 다음 단계에서 본다. 아직 못 했다는 말, 묻는 말, 하려는 말은 아니다.",
     "- change 면 kind 만 정하고 나머지는 비운다. 무엇을 어떻게 바꿀지는 다음 단계에서 정한다.",
     "- list: date 부터 endDate 까지를 묻는 것이다 (하루면 같은 날짜). 기간을 말하지 않으면 둘 다 비운다.",
@@ -57,7 +67,7 @@ export const READ = {
     "- 쓰지 않는 repeat 는 빈 문자열, days 는 빈 배열.",
   ].join("\n"),
   schema: schema({
-    action: { type: "string", enum: ["add", "list", "change", "none"] },
+    action: { type: "string", enum: ["add", "list", "change", "pc", "pc_on", "none"] },
     kind: { type: "string", enum: ["event", "todo", "alarm", "none"] },
     ...fields,
     reason: str,
@@ -270,9 +280,6 @@ function fillPatch(kind, a, { value, due }, patch) {
 
 // ── 방 앱
 
-/** 방 앱이 이유를 적어 거절한 것. 이유는 폰에만 보여 주고 로그에는 남기지 않는다. */
-class Refused extends Error {}
-
 export async function callRoom(method, kind, { id, query = "", body } = {}, fetchFn = fetch) {
   let res;
   let value;
@@ -326,7 +333,7 @@ function forModel(kind, item, n) {
 
 // ── 실행
 
-export function createVoice({ run, call = callRoom, now = Date.now }) {
+export function createVoice({ run, call = callRoom, pc = planPc, wake = sendWake, now = Date.now }) {
   /** 요청 번호 → 답. 폰이 같은 요청을 다시 보내도 한 번만 실행한다. */
   const asked = new Map();
   /** 번호표 → 버튼을 누르면 할 일 */
@@ -455,6 +462,33 @@ export function createVoice({ run, call = callRoom, now = Date.now }) {
     ].filter(Boolean).join("\n"));
   }
 
+  async function control(text, signal) {
+    const plan = await pc(text, { run, signal });
+    if (plan.reason) return say(plan.reason);
+    // 고르는 사이 앱이 연결을 끊었으면 아무것도 하지 않는다.
+    if (signal.aborted) throw new Error("aborted");
+    const act = async () => {
+      await plan.send();
+      return `데스크톱에서 실행했어요.\n${plan.summary}`;
+    };
+    if (!plan.needsConfirm) return { status: "done", message: await act(), token: null };
+    const until = now() + PC_CONFIRM_MS;
+    const token = ticket(async () => {
+      if (now() > until) throw new Refused("1분이 지나서 실행하지 않았어요. 다시 말해 주세요.");
+      return await act();
+    });
+    return { status: "confirm", message: `데스크톱에서 실행할까요? 1분 안에 눌러 주세요.\n${plan.summary}`, token };
+  }
+
+  async function turnOn() {
+    try {
+      await wake(parseWake({ pc: PC }));
+    } catch {
+      return say("데스크톱을 켜는 신호를 보내지 못했어요. 노트북의 인터넷 연결을 확인해 주세요.");
+    }
+    return { status: "done", message: "데스크톱을 켜는 신호를 보냈어요. 켜졌는지는 확인하지 못해요.", token: null };
+  }
+
   async function revisionOf(kind, id) {
     if (kind === "event") {
       const { event } = await call("GET", kind, { id });
@@ -470,6 +504,10 @@ export function createVoice({ run, call = callRoom, now = Date.now }) {
     const input = { now: `${today} (${weekday(today)}) ${at.slice(11, 16)}`, text };
     const limited = AbortSignal.any([signal, AbortSignal.timeout(WORK_TIMEOUT_MS)]);
     const a = await run(READ, input, limited);
+    if (a?.action === "pc" || a?.action === "pc_on") {
+      if (limited.aborted) throw new Error("aborted");
+      return a.action === "pc" ? await control(text, limited) : await turnOn();
+    }
     if (a?.action === "none" || a?.kind === "none") return say(line(a.reason, 200) || "무슨 말인지 알아듣지 못했어요.");
     if (!Object.hasOwn(NAMES, a?.kind ?? "")) throw new Error("no usable value");
     // 앱이 그 사이 연결을 끊었으면 아무것도 바꾸지 않는다.
@@ -486,7 +524,7 @@ export function createVoice({ run, call = callRoom, now = Date.now }) {
   });
 
   return {
-    /** → {status: "added"(취소할 수 있음)·"info", message, token} */
+    /** → {status: "added"(취소할 수 있음)·"confirm"(눌러야 실행)·"done"·"info", message, token} */
     ask(input, signal) {
       forget();
       const old = asked.get(input.id);
