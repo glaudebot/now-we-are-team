@@ -3,7 +3,7 @@
 건희 PC를 We Are Not A Team 방 서버로 쓰는 호스트 저장소예요.
 방 앱 코드(`glaudebot/we-are-not-a-team`)는 그대로 쓰고, 이 저장소에는 PC에서 띄우고 지키는 것만 둬요.
 
-**지금 상태 (12-31)** — 방 서버·디스패처(모드·답장 전용 세션·대화 모드 개발 잠금)·메모 AI(`not-a-memo`·`not-a-remote`)·Agy 워커가 모두 PC에서 돌고, 공개 주소는 `https://nwat.tail40ea22.ts.net` 예요.
+**지금 상태 (01-02)** — 방 서버·디스패처(모드·답장 전용 세션·대화 모드 개발 잠금)·메모 AI(`not-a-memo`·`not-a-remote`·`not-a-voice`·`not-a-portfolio`·`not-a-optimizer`·`not-a-calendar`·`not-a-alarm`)·Agy 워커가 모두 PC에서 돌고, 공개 주소는 `https://nwat.tail40ea22.ts.net` 예요.
 Vercel은 2026-12-21부터 쓰지 않아요 (일시 중지, `VERCEL_API_BASE` 를 넣을 때만 `/vercel` 읽기 프록시가 켜짐).
 
 | 단계 | 내용 | 문서 |
@@ -38,11 +38,11 @@ powershell -ExecutionPolicy Bypass -File host\install-watchdog.ps1 # 5분마다 
 - 주소: `https://nwat.tail40ea22.ts.net:8444` (Tailscale Serve). tailnet 에 연결된 기기만 들어오고, 8444 는 Funnel 이 쓸 수 없는 포트예요
 - 이 PC 의 Tailscale 주인 계정만 받아요 (Serve 가 붙이는 `Tailscale-User-Login` 확인). 브라우저에서 온 요청은 막아요
 - **에이전트 자동 선택 (`agent-picker.mjs`, `agy.mjs`)**: 시작 시 1회, 이후 1시간마다 디스패처 프록시(`127.0.0.1:3101/room/api/agents/heartbeats`)의 쿼터를 읽어 Claude 와 Agy(`Gemini` 그룹) 중 `max(5시간, 주간)` 사용률이 낮은 쪽을 메모리 상수(`activeAgent`)로 유지해요. 요청마다 조회하지 않고 이 상수만 보고 실행하며, 측정 2시간 경과·초기화 시각 경과·Agy 비가용·조회 실패 시에는 `claude` 를 유지해요. 실행 중 한도 초과·일시 실패가 나면 1회 한정 반대 에이전트로 폴백해요(취소·시간 초과는 제외, `activeAgent` 상수 전환은 한도 초과일 때만, `GET /health` 에 `activeAgent`·`checkedAt` 표시). 이미지가 포함된 요청(`/portfolio/parse`·`/calendar/parse` 의 캡처, `/screenshots/classify`, `/alarms/judge`)은 Agy CLI 가 이미지 입력을 지원하지 않아 Claude 로만 실행해요
-- **기능 등록·실행 레인 (`routes.mjs`, `lanes.mjs`)**: 모든 POST 경로를 공통 규칙(`parse`, `perHour`, `maxBody`, `maxRunning`, `lane`, `supportsAgy`, `finish`)으로 등록해요. 동시 실행은 `text`(CLI 텍스트 2개)·`image`(캡처·스크린샷·알람 사진 2개)·`external`(Groq 받아쓰기 4개) 레인으로 나눠 서로 `429 busy` 로 막지 않아요. `GET /health` 에 등록된 `routes` 목록과 레인별 실행 중 수(`lanes`)를 함께 보여 줘요
+- **기능 등록·실행 레인 (`routes.mjs`, `lanes.mjs`)**: 모든 POST 경로를 공통 규칙(`parse`, `perHour`, `maxBody`, `maxRunning`, `lane`, `supportsAgy`, `finish`)으로 등록해요. 동시 실행은 `text`(CLI 텍스트 2개)·`image`(캡처·스크린샷·알람 사진 2개)·`external`(Groq 받아쓰기 4개) 레인으로 나눠 서로 `429 busy` 로 막지 않아요. `GET /health` 에 등록된 `routes` 목록과 레인별 실행 중 수(`lanes`), 실행 중인 커밋(`commit`)과 `pid` 를 함께 보여 줘요
 - `POST /organize` 시간당 60번(`text`), `POST /ask` 시간당 20번(`text`), `POST /command` 시간당 60번(`text`), `POST /portfolio/parse` 시간당 60번(글 4,000자·이미지 2.8MB base64, 본문 3MB, 글은 `text`·이미지는 `image`), `POST /screenshots/classify` 시간당 300번(1~10장·장당 600KB base64, 본문 6.2MB, `image` 레인·라우트 동시 1개, Claude Haiku), `POST /calendar/parse` 시간당 60번(글 4,000자·이미지 2.8MB base64, 본문 3MB, 글은 `text`·이미지는 `image`), `POST /calendar/command` 시간당 60번(말 500자·일정 1~300개, `text`), `POST /alarms/judge` 시간당 60번(대상 200자·이미지 2.8MB base64, 본문 3MB, `image` 레인·라우트 동시 1개, Claude 전용). 앱이 연결을 끊으면 실행 중인 CLI 도 멈춰요
 - `/command` 는 적은 말을 정해진 할 일 목록으로 바꿔 폰에 돌려주기만 해요. 데스크톱에는 폰이 다시 검사한 뒤 보내요 (`command.mjs`)
 - `POST /transcribe` 는 `glaudebot/not-a-voice` 의 음성 명령 받아쓰기예요 (시간당 60번, 20초까지). 녹음을 Groq(`whisper-large-v3`, 한도를 넘으면 `whisper-large-v3-turbo`)로 보내 글자만 돌려줘요. 키는 `%USERPROFILE%\.we-are-not-a-team\groq.env` 의 `GROQ_API_KEY` 를 부를 때마다 읽어요 (`transcribe.mjs`)
-- `POST /voice` 는 `not-a-voice` 의 음성 명령 실행이에요 (시간당 60번, `voice.mjs`). 받아쓴 말을 Claude 가 일정·할 일·알람 동작 하나로 바꾸고, 서버가 검사한 뒤 디스패처 프록시(`127.0.0.1:3101/room`)를 거쳐 방 앱의 그 세 API 와 음성 요청함만 불러요
+- `POST /voice` 는 `not-a-voice` 의 음성 명령 실행이에요 (시간당 60번, `voice.mjs`). 받아쓴 말을 Claude 가 일정·할 일·알람, 데스크톱 조작, 채팅방 메시지 중 동작 하나로 바꾸고 서버가 검사해요. 방 앱은 디스패처 프록시(`127.0.0.1:3101/room`)를 거쳐 일정·할 일·알람 API, 음성 요청함, 음성 메시지 API 만 불러요
   - 추가와 조회는 바로 해요. 수정·삭제·완료·켜고 끄기·건너뛰기는 방 앱의 음성 요청함(`/api/voice-requests`)에 쌓기만 하고, 사용자가 방 앱 사이드탭 Voice 에서 골라 실행해요. 추가한 것의 `취소`는 `POST /voice/act` 예요
   - "채팅방에 ~라고 보내 줘", "클로드한테 ~ 물어봐 줘"는 방 앱의 `/api/voice-messages` 로 기본 방에 바로 올려요. 사용자 이름과 `음성` 표시가 붙고, 질문·메모로만 쓰여서 개발 지시나 승인이 되지 않아요 (#8033)
   - 데스크톱 조작("유튜브 멈춰줘", "크롬 열어줘")은 노트북이 `glaudebot/not-a-remote` 의 데스크톱 프로그램(Tailscale 8446)에 직접 보내요 (`pc.mjs`). 재생·볼륨·열기·모니터 끄기·잠금은 바로 하고, 절전·재시작·끄기는 폰에서 1분 안에 `실행`을 눌러야 해요. "컴퓨터 켜줘"는 `/wake` 와 같은 신호만 보내요
@@ -50,8 +50,8 @@ powershell -ExecutionPolicy Bypass -File host\install-watchdog.ps1 # 5분마다 
   - `취소` 번호표는 메모리에만 30분 두고, 그 사이 대상이 바뀌었으면 실행하지 않아요. 같은 요청 번호가 다시 와도 한 번만 넣어요
   - 추가·조회 때는 말만, 수정·삭제 때는 그 종류의 목록(일정은 지난 30일~앞으로 89일)도 Claude 로 보내요
 - `POST /wake` 는 리모컨 앱의 켜기예요. 같은 공유기에 랜선으로 연결된 데스크톱에 매직 패킷을 보내요 (Claude 는 부르지 않아요). `wake.mjs` 에 이름과 랜카드 주소를 적어 둔 PC 만 켤 수 있어요
-- 메모·질문·시킨 말·녹음·답은 (음성 명령으로 넣은 일정·할 일·알람과 음성 요청 말고는) DB·파일·로그·Claude·Agy 대화 기록에 남기지 않아요(Agy 실행 시 임시 로그와 해당 대화 기록·brain 폴더를 종료 직후 지워요). `host\logs\memo-ai.log` 에는 경로·결과·걸린 시간만 있어요
-- `start.ps1` 이 켜고 포트도 열어요. 코드가 바뀌면 `start.ps1` 을 다시 실행해요 (디스패처 자기 갱신은 이 서버를 다시 켜지 않아요)
+- 메모·질문·시킨 말·녹음·답은 (음성 명령으로 넣은 일정·할 일·알람, 음성 요청, 채팅방에 보낸 메시지 말고는) DB·파일·로그·Claude·Agy 대화 기록에 남기지 않아요(Agy 실행 시 임시 로그와 해당 대화 기록·brain 폴더를 종료 직후 지워요). `host\logs\memo-ai.log` 에는 경로·결과·걸린 시간만 있어요
+- `start.ps1` 이 켜고 포트도 열어요. 코드가 바뀌면 `start.ps1` 을 다시 실행해요 (디스패처 자기 갱신은 이 서버를 다시 켜지 않아요). 방의 배포 완료 카드나 웹 `/worker` 의 `start.ps1 재실행` 버튼으로도 할 수 있어요
 - 끄기: `tailscale serve --https=8444 off`. 다시 켜지 않으려면 `start.ps1 -SkipMemoAi`
 - 테스트: `node --test host/memo-ai/*.test.mjs`
 
@@ -71,12 +71,13 @@ Node 내장 모듈만 써요. Funnel·LAN 에는 열지 않아요.
 - `POST /fire` `{agent:"agy"}`: Agy 워커 `127.0.0.1:3102/wake` 로 넘겨요
 - `/room/<경로>`: 방 서버로 넘기면서 `AGENT_KEY_CLAUDE` 를 붙여요 (`claude` 자식 프로세스에는 키를 넘기지 않음)
 - `POST /reload-room`: 방 서버 리로드를 바로 깨워요 (반영 직후, 그 작업 중 교체 허용으로 교착 방지)
-- `GET /health`: `{ok, running, queued}`
+- `GET /health`: `{ok, running, queued, reloading, paused, commit, pid}`
 - 대기열은 `host\logs\dispatcher-queue.json` 에 저장해요 (방·번호·부른 사람만). 재시작하면 대기 중이던 호출은 이어서 하고, 실행 중 끊긴 작업은 다시 돌리지 않고 방에 알려요
 
 ### 자동으로 하는 일
 - **방 서버 자동 리로드** (`auto-reload.mjs`): 90초마다 방 앱 `origin/main` 과 비교해 다르면 옆 폴더 빌드 → 디스패처가 쉴 때 교체. 실패할 때만 방에 알려요 (`ROOM_RELOAD_INTERVAL_SEC`)
 - **자기 갱신** (`self-update.mjs`): 이 저장소 main 이 바뀌면 쉴 때 `git pull` → 디스패처 재시작 (`HOST_SELF_UPDATE_INTERVAL_SEC`, 기본 90, 0이면 끔)
-- **원격 콘솔** (`remote.mjs`): 방 서버 `/api/dispatcher/heartbeat` 로 상태·로그를 올리고, 웹 `/worker` 의 디스패처 카드에서 건 명령(`cancel_job`·`clear_queue`·`pause`·`resume`·`reload_room`·`restart`·`update_restart`)을 받아 실행해요
+- **원격 콘솔** (`remote.mjs`): 방 서버 `/api/dispatcher/heartbeat` 로 상태·로그를 올리고, 웹 `/worker` 의 디스패처 카드에서 건 명령(`cancel_job`·`clear_queue`·`pause`·`resume`·`reload_room`·`run_start`·`restart`·`update_restart`)을 받아 실행해요. 메모 AI 의 상태·커밋·PID 도 함께 올려요
+  - `run_start` 는 `git pull` 뒤 `start.ps1 -SkipDispatcher` 를 실행하고 메모 AI 가 응답하는지 확인해요 (#7691)
 
 PC 에서 상태를 보고 켜고 끄는 트레이 앱은 방 앱 저장소의 `tools/pc-tray` 에 있어요.
