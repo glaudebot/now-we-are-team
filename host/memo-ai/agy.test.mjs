@@ -266,6 +266,21 @@ test("runAgy: READ·CHANGE 스키마 실행·enum 검증·한도·시간 초과 
 
     // 6) 실행 파일이 없으면 바로 실패
     await assert.rejects(runAgy(ORGANIZE, MEMO, undefined, { bin: null }), /agy not found/);
+
+    // 7) 이미지 입력은 spawn 하지 않고 바로 거절
+    let spawned = false;
+    await assert.rejects(
+      runAgy(ORGANIZE, { text: "", image: { mediaType: "image/jpeg", data: "/9j/4AAQ" } }, undefined, {
+        bin: "agy",
+        spawnFn: () => {
+          spawned = true;
+          return makeChild();
+        },
+        workspaceDir: ws,
+      }),
+      /does not support image/,
+    );
+    assert.equal(spawned, false);
   } finally {
     rmSync(ws, { recursive: true, force: true });
   }

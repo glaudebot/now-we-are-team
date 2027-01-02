@@ -93,39 +93,87 @@ export function claudeBin() {
   return existsSync(bin) ? bin : null;
 }
 
-export function claudeArgs(task) {
+export function inputImages(input) {
+  if (input?.image) return input.image;
+  if (Array.isArray(input?.images) && input.images.length > 0) return input.images;
+  return null;
+}
+
+/** 여러 장이면 답에서 가리킬 수 있게 사진마다 앞에 번호를 붙인다. */
+export function claudeImageMessage(image, text = "", ask = "") {
+  const block = (i) => ({ type: "image", source: { type: "base64", media_type: i.mediaType, data: i.data } });
+  const images = Array.isArray(image)
+    ? image.flatMap((i, at) => [{ type: "text", text: `사진 ${at + 1}` }, block(i)])
+    : [block(image)];
+  const content = [...images, { type: "text", text: text || ask }];
+  return `${JSON.stringify({ type: "user", message: { role: "user", content } })}\n`;
+}
+
+export function claudeArgs(task, { stream = false } = {}) {
   return [
     "-p",
-    "--model", "sonnet",
+    "--model", task.model ?? "sonnet",
     "--tools", "",
     "--strict-mcp-config",
     "--setting-sources", "",
     "--disable-slash-commands",
     "--no-session-persistence",
-    "--output-format", "json",
+    // 이미지는 stream-json 입력으로만 넘길 수 있고, 이때 출력도 줄 단위 JSON 이다.
+    ...(stream
+      ? ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
+      : ["--output-format", "json"]),
     "--system-prompt", task.system,
     "--json-schema", task.schema,
   ];
 }
 
-/** [signal] 이 취소되면(앱이 연결을 끊으면) 실행 중인 CLI 도 끈다. 오류에는 메모 내용을 담지 않는다. */
+/** [signal] 이 취소되면(앱이 연결을 끊으면) 실행 중인 CLI 도 끈다. 오류에는 메모·이미지 내용을 담지 않는다. */
 export function runClaude(task, input, signal, { bin = claudeBin(), spawnFn = spawn } = {}) {
   if (!bin) return Promise.reject(new Error("claude not found"));
+  const images = inputImages(input);
+  const stream = Boolean(images);
   return new Promise((resolve, reject) => {
     // 저장소 밖에서 실행해 CLAUDE.md 를 읽지 않게 한다.
-    const child = spawnFn(bin, claudeArgs(task), {
+    const child = spawnFn(bin, claudeArgs(task, { stream }), {
       cwd: tmpdir(),
       env: cliEnv(process.env),
       windowsHide: true,
-      timeout: TIMEOUT_MS,
+      timeout: task.timeoutMs ?? TIMEOUT_MS,
       signal,
       stdio: ["pipe", "pipe", "pipe"],
     });
     let out = "";
+    let buf = "";
+    let lastLine = "";
+    let streamResult = null;
     let errOut = "";
+
+    function consumeLine(raw) {
+      const textLine = raw.trim();
+      if (!textLine) return;
+      lastLine = textLine.slice(-2000);
+      if (!textLine.startsWith("{")) return;
+      try {
+        const parsed = JSON.parse(textLine);
+        if (parsed?.type === "result") streamResult = parsed;
+      } catch {
+        // JSON 이 아닌 줄은 건너뛴다.
+      }
+    }
+
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
-      if (out.length < MAX_OUTPUT) out += chunk;
+      if (stream) {
+        buf += chunk;
+        let nl;
+        while ((nl = buf.indexOf("\n")) !== -1) {
+          consumeLine(buf.slice(0, nl));
+          buf = buf.slice(nl + 1);
+        }
+        if (buf.length > MAX_OUTPUT) buf = buf.slice(-MAX_OUTPUT);
+      } else if (out.length < MAX_OUTPUT) {
+        out += chunk;
+      }
     });
     child.stderr?.setEncoding?.("utf8");
     child.stderr?.on?.("data", (chunk) => {
@@ -134,14 +182,18 @@ export function runClaude(task, input, signal, { bin = claudeBin(), spawnFn = sp
     child.on("error", (e) => reject(new Error(e.name === "AbortError" ? "aborted" : "claude spawn failed")));
     child.stdin.on("error", () => {});
     child.on("close", (code) => {
+      if (stream && buf) consumeLine(buf);
       if (code !== 0) {
         if (signal?.aborted) return reject(new Error("aborted"));
-        if (isQuotaText(errOut) || isQuotaText(out)) return reject(quotaError("claude quota"));
+        if (isQuotaText(errOut) || isQuotaText(stream ? lastLine : out) || isQuotaText(streamResult?.result)) {
+          return reject(quotaError("claude quota"));
+        }
         if (code === null) return reject(timeoutError("claude exit timeout"));
         return reject(new Error(`claude exit ${code}`));
       }
       try {
-        const result = JSON.parse(out);
+        const result = stream ? streamResult : JSON.parse(out);
+        if (!result || typeof result !== "object") return reject(new Error("claude output is not JSON"));
         if (result.is_error) {
           const raw = typeof result.result === "string" ? result.result : typeof result.error === "string" ? result.error : "";
           if (isQuotaText(raw) || isQuotaText(errOut)) return reject(quotaError("claude quota"));
@@ -152,6 +204,6 @@ export function runClaude(task, input, signal, { bin = claudeBin(), spawnFn = sp
         reject(new Error("claude output is not JSON"));
       }
     });
-    child.stdin.end(JSON.stringify(input));
+    child.stdin.end(stream ? claudeImageMessage(images, input.text ?? "", task.ask ?? "") : JSON.stringify(input));
   });
 }

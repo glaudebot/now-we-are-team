@@ -247,4 +247,36 @@ test("러너: 한도 초과일 때만 activeAgent 전환, 일반 오류는 그 �
   });
   await assert.rejects(bothFail({}, {}), /agy exit 1/);
   assert.equal(picker.current(), "claude");
+
+  // 7) 이미지 입력이나 supportsAgy=false 작업은 activeAgent 가 agy 여도 claude 만 호출하고 agy 로 폴백하지 않는다
+  picker.switchTo("agy", "test");
+  const imgCalls = [];
+  let claudeImgErr = null;
+  const imgRun = createAgentRunner({
+    picker,
+    runners: {
+      claude: async () => {
+        imgCalls.push("claude");
+        if (claudeImgErr) throw claudeImgErr;
+        return { ok: "claude-img" };
+      },
+      agy: async () => {
+        imgCalls.push("agy");
+        return { ok: "agy" };
+      },
+    },
+  });
+  assert.deepEqual(
+    await imgRun({ supportsAgy: (i) => !i?.image }, { text: "", image: { mediaType: "image/jpeg", data: "/9j/4AAQ" } }),
+    { ok: "claude-img" },
+  );
+  assert.deepEqual(imgCalls, ["claude"]);
+  // 글만 있으면 activeAgent(agy)로 실행한다
+  assert.deepEqual(await imgRun({ supportsAgy: (i) => !i?.image }, { text: "삼성전자 10주" }), { ok: "agy" });
+  assert.deepEqual(imgCalls, ["claude", "agy"]);
+  // 이미지 요청에서 claude 가 실패해도 agy 로 폴백하지 않는다
+  imgCalls.length = 0;
+  claudeImgErr = Object.assign(new Error("claude quota"), { quota: true });
+  await assert.rejects(imgRun({ supportsAgy: false }, { images: [{ mediaType: "image/jpeg", data: "/9j/4AAQ" }] }), /claude quota/);
+  assert.deepEqual(imgCalls, ["claude"]);
 });

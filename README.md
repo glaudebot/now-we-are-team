@@ -34,11 +34,11 @@ powershell -ExecutionPolicy Bypass -File host\install-watchdog.ps1 # 5분마다 
 - `host\.env.local` 을 고친 뒤에는 `start.ps1` 만 다시 돌려도 새 값이 방 앱에 들어가요
 
 ## 메모 AI (`host/memo-ai/server.mjs`, 127.0.0.1:3103)
-폰 앱 `glaudebot/not-a-memo` 의 메모 정리·질문, `glaudebot/not-a-remote` 의 말로 시키기, `glaudebot/not-a-voice` 의 음성 명령 실행을 PC 에 로그인된 Claude 또는 Agy CLI(도구 차단)로 처리해요. Node 내장 모듈만 써요.
+폰 앱 `glaudebot/not-a-memo` 의 메모 정리·질문, `glaudebot/not-a-remote` 의 말로 시키기, `glaudebot/not-a-voice` 의 음성 명령 실행, `glaudebot/not-a-portfolio` 의 캡처·글 읽기, `glaudebot/not-a-optimizer` 의 스크린샷 분류를 PC 에 로그인된 Claude 또는 Agy CLI(도구 차단)로 처리해요. Node 내장 모듈만 써요.
 - 주소: `https://nwat.tail40ea22.ts.net:8444` (Tailscale Serve). tailnet 에 연결된 기기만 들어오고, 8444 는 Funnel 이 쓸 수 없는 포트예요
 - 이 PC 의 Tailscale 주인 계정만 받아요 (Serve 가 붙이는 `Tailscale-User-Login` 확인). 브라우저에서 온 요청은 막아요
-- **에이전트 자동 선택 (`agent-picker.mjs`, `agy.mjs`)**: 시작 시 1회, 이후 1시간마다 디스패처 프록시(`127.0.0.1:3101/room/api/agents/heartbeats`)의 쿼터를 읽어 Claude 와 Agy(`Gemini` 그룹) 중 `max(5시간, 주간)` 사용률이 낮은 쪽을 메모리 상수(`activeAgent`)로 유지해요. 요청마다 조회하지 않고 이 상수만 보고 실행하며, 측정 2시간 경과·초기화 시각 경과·Agy 비가용·조회 실패 시에는 `claude` 를 유지해요. 실행 중 한도 초과·일시 실패가 나면 1회 한정 반대 에이전트로 폴백해요(취소·시간 초과는 제외, `activeAgent` 상수 전환은 한도 초과일 때만, `GET /health` 에 `activeAgent`·`checkedAt` 표시)
-- `POST /organize` 시간당 60번, `POST /ask` 시간당 20번, `POST /command` 시간당 60번, 동시에 2개까지. 앱이 연결을 끊으면 Claude 도 멈춰요
+- **에이전트 자동 선택 (`agent-picker.mjs`, `agy.mjs`)**: 시작 시 1회, 이후 1시간마다 디스패처 프록시(`127.0.0.1:3101/room/api/agents/heartbeats`)의 쿼터를 읽어 Claude 와 Agy(`Gemini` 그룹) 중 `max(5시간, 주간)` 사용률이 낮은 쪽을 메모리 상수(`activeAgent`)로 유지해요. 요청마다 조회하지 않고 이 상수만 보고 실행하며, 측정 2시간 경과·초기화 시각 경과·Agy 비가용·조회 실패 시에는 `claude` 를 유지해요. 실행 중 한도 초과·일시 실패가 나면 1회 한정 반대 에이전트로 폴백해요(취소·시간 초과는 제외, `activeAgent` 상수 전환은 한도 초과일 때만, `GET /health` 에 `activeAgent`·`checkedAt` 표시). 이미지가 포함된 요청(`/portfolio/parse` 의 캡처, `/screenshots/classify`)은 Agy CLI 가 이미지 입력을 지원하지 않아 Claude 로만 실행해요
+- `POST /organize` 시간당 60번, `POST /ask` 시간당 20번, `POST /command` 시간당 60번, `POST /portfolio/parse` 시간당 60번(글 4,000자·이미지 2.8MB base64, 본문 3MB), `POST /screenshots/classify` 시간당 300번(1~10장·장당 600KB base64, 본문 6.2MB, 동시 1개, Claude Haiku), 전체 동시에 2개까지. 앱이 연결을 끊으면 Claude 도 멈춰요
 - `/command` 는 적은 말을 정해진 할 일 목록으로 바꿔 폰에 돌려주기만 해요. 데스크톱에는 폰이 다시 검사한 뒤 보내요 (`command.mjs`)
 - `POST /transcribe` 는 `glaudebot/not-a-voice` 의 음성 명령 받아쓰기예요 (시간당 60번, 20초까지). 녹음을 Groq(`whisper-large-v3`, 한도를 넘으면 `whisper-large-v3-turbo`)로 보내 글자만 돌려줘요. 키는 `%USERPROFILE%\.we-are-not-a-team\groq.env` 의 `GROQ_API_KEY` 를 부를 때마다 읽어요 (`transcribe.mjs`)
 - `POST /voice` 는 `not-a-voice` 의 음성 명령 실행이에요 (시간당 60번, `voice.mjs`). 받아쓴 말을 Claude 가 일정·할 일·알람 동작 하나로 바꾸고, 서버가 검사한 뒤 디스패처 프록시(`127.0.0.1:3101/room`)를 거쳐 방 앱의 그 세 API 와 음성 요청함만 불러요
