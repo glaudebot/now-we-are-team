@@ -1,6 +1,6 @@
 // 리모컨 앱(not-a-remote)의 "말로 시키기": 적은 말을 정해진 할 일 목록으로 바꾼다. 여기서 실행하지 않고, 폰이 다시 검사한 뒤 PC 로 보낸다.
 
-const MAX_TEXT = 300;
+export const MAX_TEXT = 300;
 const MAX_NAMES = 1000;
 const MAX_NAME = 200;
 const MAX_NAMES_TOTAL = 60_000;
